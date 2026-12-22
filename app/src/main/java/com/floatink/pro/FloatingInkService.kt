@@ -274,7 +274,7 @@ class FloatingInkService : Service() {
             }
             ACTION_RESET_BOARD -> {
                 if (isTouchLocked) setTouchLock(false)
-                val targetPages = prefs.getInt("default_pages", InkCanvasView.DEFAULT_PAGES).coerceIn(1, 20)
+                val targetPages = 1
                 inkView.clearAll()
                 inkView.configureInitialPages(targetPages)
                 inkView.resetView()
@@ -569,7 +569,7 @@ class FloatingInkService : Service() {
         val savedWet = prefs.getFloat("pen_wetness", 0.70f).coerceIn(0f, 1f)
         val savedEraser = prefs.getFloat("eraser_width_world", 40f).coerceIn(12f, 120f)
         val savedOpacity = prefs.getFloat("sheet_opacity", 1.0f).coerceIn(0f, 1f)
-        val defaultPages = prefs.getInt("default_pages", InkCanvasView.DEFAULT_PAGES).coerceIn(1, 20)
+        val defaultPages = 1
 
         inkView = InkCanvasView(this).apply {
             penColor = penColors[selectedPenIndex]

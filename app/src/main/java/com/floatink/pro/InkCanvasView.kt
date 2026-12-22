@@ -35,7 +35,7 @@ class InkCanvasView(context: Context) : View(context) {
         const val PAGE_W = 1000f
         const val PAGE_H = 1414.21356f
         const val PAGE_GAP = 0f
-        const val DEFAULT_PAGES = 6
+        const val DEFAULT_PAGES = 1
         const val MIN_ZOOM = 0.15f
         const val MAX_ZOOM = 10.0f
     }
@@ -334,7 +334,7 @@ class InkCanvasView(context: Context) : View(context) {
             initialViewportApplied = true
             val hMargin = dpF(8f)
             val availW = max(120f, w.toFloat() - hMargin * 2f)
-            viewScale = safeClamp(availW / PAGE_W, MIN_ZOOM, MAX_ZOOM)
+            viewScale = safeClamp(availW / PAGE_W, 0.35f, MAX_ZOOM)
             viewOffsetX = (w.toFloat() - PAGE_W * viewScale) * 0.5f
             viewOffsetY = topViewportInsetPx
             clampOffsets()
@@ -378,7 +378,7 @@ class InkCanvasView(context: Context) : View(context) {
                     canvas.drawRect(pageScreenRect, sheetFillPaint)
                     if (!hideVisualGuides) {
                         sheetBorderPaint.alpha = (fillAlpha * 115) / 255
-                        canvas.drawLine(sx0, sy1, sx1, sy1, sheetBorderPaint)
+                        canvas.drawRect(pageScreenRect, sheetBorderPaint)
                     }
                 } else if (!hideVisualGuides) {
                     // Subtle dashed edge guide when sheet is 0% transparent so A4 boundaries stay visible

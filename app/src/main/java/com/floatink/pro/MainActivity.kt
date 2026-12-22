@@ -701,7 +701,7 @@ class MainActivity : Activity() {
             setOnClickListener { changeDefaultPages(-1) }
         }
         lblDefPages = TextView(this).apply {
-            text = "6"
+            text = "1"
             setTextColor(accentCyan)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
@@ -828,7 +828,7 @@ class MainActivity : Activity() {
     }
 
     private fun changeDefaultPages(delta: Int) {
-        val cur = prefs.getInt("default_pages", InkCanvasView.DEFAULT_PAGES)
+        val cur = 1
         val next = (cur + delta).coerceIn(1, 20)
         prefs.edit().putInt("default_pages", next).apply()
         lblDefPages.text = "$next"
@@ -862,7 +862,7 @@ class MainActivity : Activity() {
         seekDefOpacity.progress = op
         lblDefOpacity.text = "Default Sheet Opacity: $op%"
 
-        val pages = prefs.getInt("default_pages", InkCanvasView.DEFAULT_PAGES).coerceIn(1, 20)
+        val pages = 1.coerceIn(1, 20)
         lblDefPages.text = "$pages"
 
         updatePresetChips(prefs.getString("window_preset", "full") ?: "full")
