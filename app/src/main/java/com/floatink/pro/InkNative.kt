@@ -19,6 +19,35 @@ object InkNative {
     external fun nativeCreate(): Long
     external fun nativeDestroy(ptr: Long)
 
+    external fun nativeConfigureLayout(
+        ptr: Long,
+        pageW: Float,
+        pageH: Float,
+        pageGap: Float,
+        initialPages: Int
+    )
+
+    external fun nativeGetPageCount(ptr: Long): Int
+    external fun nativeAddPage(ptr: Long, insertAfterIndex: Int): Int
+
+    external fun nativeDeletePage(
+        ptr: Long,
+        bitmap: Bitmap,
+        pageIndex: Int,
+        viewScale: Float,
+        offsetX: Float,
+        offsetY: Float
+    ): Boolean
+
+    external fun nativeClearPage(
+        ptr: Long,
+        bitmap: Bitmap,
+        pageIndex: Int,
+        viewScale: Float,
+        offsetX: Float,
+        offsetY: Float
+    ): Boolean
+
     external fun nativeBeginStroke(
         ptr: Long,
         bitmap: Bitmap,
@@ -27,12 +56,12 @@ object InkNative {
         sx: Float,
         sy: Float,
         timeMs: Long,
-        baseWidthPx: Float,
+        baseWidthWorld: Float,
         wetness: Float,
         viewScale: Float,
         offsetX: Float,
         offsetY: Float
-    )
+    ): Boolean
 
     external fun nativeMoveStroke(
         ptr: Long,
@@ -40,7 +69,7 @@ object InkNative {
         sx: Float,
         sy: Float,
         timeMs: Long,
-        baseWidthPx: Float,
+        baseWidthWorld: Float,
         wetness: Float,
         viewScale: Float,
         offsetX: Float,
@@ -71,7 +100,7 @@ object InkNative {
         bitmap: Bitmap,
         sx: Float,
         sy: Float,
-        eraserWidthPx: Float,
+        eraserWidthWorld: Float,
         viewScale: Float,
         offsetX: Float,
         offsetY: Float
@@ -86,7 +115,7 @@ object InkNative {
     ): Boolean
 
     external fun nativeCanUndo(ptr: Long): Boolean
-    external fun nativeGetStrokeCount(ptr: Long): Int
+    external fun nativeGetStrokeCount(ptr: Long, pageIndex: Int): Int
 
     external fun nativeRenderAll(
         ptr: Long,
@@ -100,6 +129,7 @@ object InkNative {
 
     external fun nativeGetInkBounds(
         ptr: Long,
+        pageIndex: Int,
         viewScale: Float,
         offsetX: Float,
         offsetY: Float,
@@ -107,4 +137,3 @@ object InkNative {
         outBounds: FloatArray
     ): Boolean
 }
-
