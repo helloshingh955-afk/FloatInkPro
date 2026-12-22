@@ -738,6 +738,18 @@ class FloatingInkService : Service() {
         }
         mainPill.addView(btnGoogle)
 
+        // Main-bar Lock (🔒) — tap to pass touches straight to background app
+        val btnLockMain = makeSmallBtn("🔒", Color.parseColor("#0F172A"), Color.WHITE, padHDp = 4f, textSp = 11f).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(25f), dp(25f)).apply {
+                marginEnd = dp(3f)
+            }
+            setOnClickListener {
+                hideAllSubBars()
+                setTouchLock(true)
+            }
+        }
+        mainPill.addView(btnLockMain)
+
         // More Menu (⋯)
         btnMore = makeSmallBtn("⋯", padHDp = 5f, textSp = 12f).apply {
             layoutParams = LinearLayout.LayoutParams(dp(25f), dp(25f)).apply {

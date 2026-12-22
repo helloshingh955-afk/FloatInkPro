@@ -10,36 +10,32 @@
 
 namespace {
 
-constexpr size_t kMaxPointsPerStroke = 12000;
-constexpr size_t kMaxTotalLivePoints = 250000;
+constexpr size_t kMaxPointsPerStroke = 16000;
+constexpr size_t kMaxTotalLivePoints = 400000;
 constexpr size_t kMaxUndoSteps = 50;
-constexpr float kMaxRadiusPx = 220.0f;
+constexpr float kMaxRadiusPx = 640.0f;
 
 struct InkPoint {
-    float wx;
-    float wy;
-    float wr;
+    float wx; // world X in [0, pageW]
+    float wy; // world Y in [0, pageH]
+    float wr; // exact world radius (scales proportionally with zoom!)
 };
 
 struct InkStroke {
     uint64_t id = 0;
-    int type = 0;          // 0 = wet ink pen, 1 = area eraser
+    int type = 0;          // 0 = pen, 1 = area eraser
     uint32_t color = 0u;   // 0xAARRGGBB
-    float wetness = 0.85f; // 0.0 - 1.0
+    float wetness = 0.7f;
     std::vector<InkPoint> pts;
     float minX = 0.0f, minY = 0.0f, maxX = 0.0f, maxY = 0.0f;
-};
-
-enum class UndoKind : uint8_t {
-    ADD_STROKE,
-    ERASE_STROKE,
-    CLEAR_ALL
 };
 
 struct RemovedStroke {
     size_t index = 0;
     InkStroke stroke;
 };
+
+enum class UndoKind : uint8_t { ADD_STROKE, ERASE_STROKE, CLEAR_ALL };
 
 struct UndoEntry {
     UndoKind kind = UndoKind::ADD_STROKE;
@@ -48,9 +44,12 @@ struct UndoEntry {
     std::vector<InkStroke> cleared;
 };
 
-static inline bool isFin(float v) {
-    return std::isfinite(v);
-}
+struct ClipRect {
+    int minX = 0, minY = 0, maxX = -1, maxY = -1;
+    bool empty() const { return minX > maxX || minY > maxY; }
+};
+
+static inline bool isFin(float v) { return std::isfinite(v); }
 
 static inline float clampf(float v, float lo, float hi) {
     if (!isFin(v)) return lo;
@@ -58,7 +57,7 @@ static inline float clampf(float v, float lo, float hi) {
 }
 
 static inline float safeScaleVal(float s) {
-    return isFin(s) ? clampf(s, 0.10f, 16.0f) : 1.0f;
+    return isFin(s) ? clampf(s, 0.08f, 16.0f) : 1.0f;
 }
 
 static inline uint32_t packRGBA(float r, float g, float b, float a) {
@@ -79,54 +78,72 @@ static inline void unpackRGBA(uint32_t p, float& r, float& g, float& b, float& a
 
 static inline void expandBounds(InkStroke& s, float wx, float wy, float wr) {
     if (s.pts.size() == 1) {
-        s.minX = wx - wr;
-        s.maxX = wx + wr;
-        s.minY = wy - wr;
-        s.maxY = wy + wr;
+        s.minX = wx - wr; s.maxX = wx + wr;
+        s.minY = wy - wr; s.maxY = wy + wr;
     } else {
-        s.minX = std::min(s.minX, wx - wr);
-        s.maxX = std::max(s.maxX, wx + wr);
-        s.minY = std::min(s.minY, wy - wr);
-        s.maxY = std::max(s.maxY, wy + wr);
+        s.minX = std::min(s.minX, wx - wr); s.maxX = std::max(s.maxX, wx + wr);
+        s.minY = std::min(s.minY, wy - wr); s.maxY = std::max(s.maxY, wy + wr);
     }
+}
+
+static ClipRect computePageClip(
+        const AndroidBitmapInfo& info,
+        float pageW, float pageH,
+        float safeScale, float ox, float oy) {
+    const int w = static_cast<int>(info.width);
+    const int h = static_cast<int>(info.height);
+    if (w <= 0 || h <= 0) return {};
+
+    const float pL = ox;
+    const float pR = pageW * safeScale + ox;
+    const float pT = oy;
+    const float pB = pageH * safeScale + oy;
+    if (!isFin(pL) || !isFin(pR) || !isFin(pT) || !isFin(pB)) return {};
+
+    ClipRect c;
+    c.minX = std::max(0, static_cast<int>(std::floor(clampf(pL, 0.0f, static_cast<float>(w)))));
+    c.maxX = std::min(w - 1, static_cast<int>(std::ceil(clampf(pR, 0.0f, static_cast<float>(w)))));
+    c.minY = std::max(0, static_cast<int>(std::floor(clampf(pT, 0.0f, static_cast<float>(h)))));
+    c.maxY = std::min(h - 1, static_cast<int>(std::ceil(clampf(pB, 0.0f, static_cast<float>(h)))));
+    return c;
 }
 
 static void drawCapsule(
         uint8_t* base,
         const AndroidBitmapInfo& info,
+        const ClipRect& clip,
         float x0, float y0, float r0,
         float x1, float y1, float r1,
         uint32_t argbColor,
         bool isEraser,
         float aaWidth) {
 
-    if (!base) return;
+    if (!base || clip.empty()) return;
     if (!isFin(x0) || !isFin(y0) || !isFin(r0) || !isFin(x1) || !isFin(y1) || !isFin(r1)) return;
 
-    const float cr0 = clampf(r0, 0.15f, kMaxRadiusPx);
-    const float cr1 = clampf(r1, 0.15f, kMaxRadiusPx);
-    const float safeAA = clampf(aaWidth, 0.75f, 4.0f);
+    const float cr0 = clampf(r0, 0.4f, kMaxRadiusPx);
+    const float cr1 = clampf(r1, 0.4f, kMaxRadiusPx);
+    const float safeAA = clampf(aaWidth, 0.8f, 3.5f);
     const float halfAA = safeAA * 0.5f;
-    const float maxR = std::max(cr0, cr1) + halfAA + 0.75f;
+    const float maxR = std::max(cr0, cr1) + halfAA + 1.0f;
 
-    const int w = static_cast<int>(info.width);
-    const int h = static_cast<int>(info.height);
-    if (w <= 0 || h <= 0) return;
+    const float fMinX = static_cast<float>(clip.minX);
+    const float fMaxX = static_cast<float>(clip.maxX);
+    const float fMinY = static_cast<float>(clip.minY);
+    const float fMaxY = static_cast<float>(clip.maxY);
 
     const float segMinX = std::min(x0, x1) - maxR;
     const float segMaxX = std::max(x0, x1) + maxR;
     const float segMinY = std::min(y0, y1) - maxR;
     const float segMaxY = std::max(y0, y1) + maxR;
 
-    if (segMaxX < 0.0f || segMinX >= static_cast<float>(w) ||
-        segMaxY < 0.0f || segMinY >= static_cast<float>(h)) {
-        return;
-    }
+    if (segMaxX < fMinX || segMinX > fMaxX + 1.0f ||
+        segMaxY < fMinY || segMinY > fMaxY + 1.0f) return;
 
-    const int minX = std::max(0, static_cast<int>(std::floor(segMinX)));
-    const int maxX = std::min(w - 1, static_cast<int>(std::ceil(segMaxX)));
-    const int minY = std::max(0, static_cast<int>(std::floor(segMinY)));
-    const int maxY = std::min(h - 1, static_cast<int>(std::ceil(segMaxY)));
+    const int minX = std::max(clip.minX, static_cast<int>(std::floor(clampf(segMinX, fMinX, fMaxX))));
+    const int maxX = std::min(clip.maxX, static_cast<int>(std::ceil(clampf(segMaxX, fMinX, fMaxX))));
+    const int minY = std::max(clip.minY, static_cast<int>(std::floor(clampf(segMinY, fMinY, fMaxY))));
+    const int maxY = std::min(clip.maxY, static_cast<int>(std::ceil(clampf(segMaxY, fMinY, fMaxY))));
     if (minX > maxX || minY > maxY) return;
 
     const float dx = x1 - x0;
@@ -136,13 +153,9 @@ static void drawCapsule(
     const float invAA = 1.0f / safeAA;
 
     constexpr float kInv255 = 1.0f / 255.0f;
-    const float sa = static_cast<float>((argbColor >> 24) & 0xFFu) * kInv255;
-    if (!isEraser && sa <= 0.002f) return;
-
     const float sr = static_cast<float>((argbColor >> 16) & 0xFFu) * kInv255;
     const float sg = static_cast<float>((argbColor >> 8) & 0xFFu) * kInv255;
     const float sb = static_cast<float>(argbColor & 0xFFu) * kInv255;
-    const bool opaqueSource = (!isEraser && sa >= 0.996f);
     const uint32_t solidPixel = packRGBA(sr, sg, sb, 1.0f);
 
     for (int y = minY; y <= maxY; ++y) {
@@ -152,7 +165,7 @@ static void drawCapsule(
         for (int x = minX; x <= maxX; ++x) {
             const uint32_t dstPx = row[x];
             if (isEraser && dstPx == 0u) continue;
-            if (opaqueSource && dstPx == solidPixel) continue;
+            if (!isEraser && dstPx == solidPixel) continue;
 
             const float px = static_cast<float>(x) + 0.5f;
             float t = 0.0f;
@@ -172,14 +185,12 @@ static void drawCapsule(
             const float inner = cr - halfAA;
             float cov;
             if (inner > 0.0f && distSq <= inner * inner) {
-                cov = isEraser ? 1.0f : sa;
+                cov = 1.0f;
             } else {
                 const float dist = std::sqrt(distSq) - cr;
                 const float u = clampf(0.5f - dist * invAA, 0.0f, 1.0f);
                 if (u <= 0.0f) continue;
-                // Cubic smoothstep for glossy, round ink edge
-                const float sm = u * u * (3.0f - 2.0f * u);
-                cov = isEraser ? sm : (sm * sa);
+                cov = u * u * (3.0f - 2.0f * u);
             }
 
             if (isEraser) {
@@ -213,7 +224,6 @@ static void drawCapsule(
 static void clearBitmap(uint8_t* base, const AndroidBitmapInfo& info) {
     if (!base || info.width == 0 || info.height == 0) return;
     const size_t rowBytes = static_cast<size_t>(info.width) * 4u;
-    if (info.stride < rowBytes) return;
     for (uint32_t y = 0; y < info.height; ++y) {
         std::memset(base + static_cast<size_t>(y) * info.stride, 0, rowBytes);
     }
@@ -235,13 +245,16 @@ static float distPointToSegmentSq(float px, float py, float x0, float y0, float 
 class InkEngine {
 public:
     std::mutex mtx;
+    float pageW = 1000.0f;
+    float pageH = 1414.21356f;
+
     std::vector<InkStroke> strokes;
     std::vector<UndoEntry> undoStack;
     std::vector<RemovedStroke> pendingErase;
     bool eraseGestureActive = false;
+
     uint64_t nextStrokeId = 1;
     uint64_t activeStrokeId = 0;
-
     bool active = false;
     float smoothX = 0.0f, smoothY = 0.0f;
     float prevMidX = 0.0f, prevMidY = 0.0f, prevMidR = 0.0f;
@@ -263,24 +276,18 @@ public:
         return true;
     }
 
-    size_t livePointCount() const {
+    size_t totalLivePointsUnlocked() const {
         size_t total = 0;
-        for (const auto& s : strokes) {
-            total += s.pts.size();
-        }
+        for (const auto& s : strokes) total += s.pts.size();
         return total;
     }
 
-    void pushUndo(UndoEntry&& entry) {
+    void pushUndoUnlocked(UndoEntry&& e) {
         try {
-            if (undoStack.size() >= kMaxUndoSteps) {
-                undoStack.erase(undoStack.begin());
-            }
-            undoStack.push_back(std::move(entry));
-        } catch (const std::bad_alloc&) {
-            if (!undoStack.empty()) {
-                undoStack.clear();
-            }
+            if (undoStack.size() >= kMaxUndoSteps) undoStack.erase(undoStack.begin());
+            undoStack.push_back(std::move(e));
+        } catch (...) {
+            undoStack.clear();
         }
     }
 
@@ -290,8 +297,14 @@ public:
             e.kind = UndoKind::ERASE_STROKE;
             e.removed = std::move(pendingErase);
             pendingErase.clear();
-            pushUndo(std::move(e));
+            pushUndoUnlocked(std::move(e));
         }
+    }
+
+    void configureLayout(float w, float h, float, int) {
+        std::lock_guard<std::mutex> guard(mtx);
+        if (isFin(w) && w >= 200.0f) pageW = clampf(w, 200.0f, 4000.0f);
+        if (isFin(h) && h >= 200.0f) pageH = clampf(h, 200.0f, 6000.0f);
     }
 
     void renderAllUnlocked(JNIEnv* env, jobject bitmap, float viewScale, float offsetX, float offsetY) {
@@ -304,19 +317,16 @@ public:
         const float safeScale = safeScaleVal(viewScale);
         const float ox = isFin(offsetX) ? offsetX : 0.0f;
         const float oy = isFin(offsetY) ? offsetY : 0.0f;
-        const float invScale = 1.0f / safeScale;
-
-        const float vMinX = (-ox) * invScale - 6.0f * invScale;
-        const float vMaxX = (static_cast<float>(info.width) - ox) * invScale + 6.0f * invScale;
-        const float vMinY = (-oy) * invScale - 6.0f * invScale;
-        const float vMaxY = (static_cast<float>(info.height) - oy) * invScale + 6.0f * invScale;
+        const ClipRect clip = computePageClip(info, pageW, pageH, safeScale, ox, oy);
+        if (clip.empty()) {
+            AndroidBitmap_unlockPixels(env, bitmap);
+            return;
+        }
 
         for (const auto& s : strokes) {
             if (s.pts.empty()) continue;
-            if (s.maxX < vMinX || s.minX > vMaxX || s.maxY < vMinY || s.minY > vMaxY) continue;
-
             const bool isEraser = (s.type == 1);
-            const float aa = isEraser ? 1.05f : (0.95f + clampf(s.wetness, 0.0f, 1.0f) * 0.45f);
+            const float aa = isEraser ? 1.05f : (1.0f + clampf(s.wetness, 0.0f, 1.0f) * 0.4f);
 
             float lx = s.pts[0].wx * safeScale + ox;
             float ly = s.pts[0].wy * safeScale + oy;
@@ -329,34 +339,30 @@ public:
                 const float bx = b.wx * safeScale + ox;
                 const float by = b.wy * safeScale + oy;
                 const float br = b.wr * safeScale;
-                const float d = std::hypot(bx - lx, by - ly);
-                // Decimate dense zoomed-out segments while keeping endpoints intact
-                if (i == lastIdx || d >= 0.75f || std::fabs(br - lr) >= 0.35f) {
-                    drawCapsule(base, info, lx, ly, lr, bx, by, br, s.color, isEraser, aa);
-                    lx = bx;
-                    ly = by;
-                    lr = br;
+                if (i == lastIdx || std::hypot(bx - lx, by - ly) >= 0.7f || std::fabs(br - lr) >= 0.3f) {
+                    drawCapsule(base, info, clip, lx, ly, lr, bx, by, br, s.color, isEraser, aa);
+                    lx = bx; ly = by; lr = br;
                     drewAny = true;
                 }
             }
             if (!drewAny) {
-                drawCapsule(base, info, lx, ly, lr, lx, ly, lr, s.color, isEraser, aa);
+                drawCapsule(base, info, clip, lx, ly, lr, lx, ly, lr, s.color, isEraser, aa);
             }
         }
 
         AndroidBitmap_unlockPixels(env, bitmap);
     }
 
-    void beginStroke(
+    bool beginStroke(
             JNIEnv* env, jobject bitmap,
             int type, uint32_t color,
             float sx, float sy, int64_t timeMs,
-            float baseWidthPx, float wetness,
+            float baseWidthWorld, float wetness,
             float viewScale, float offsetX, float offsetY) {
 
-        if (!isFin(sx) || !isFin(sy)) return;
+        if (!isFin(sx) || !isFin(sy)) return false;
         std::lock_guard<std::mutex> guard(mtx);
-        if (livePointCount() >= kMaxTotalLivePoints) return;
+        if (totalLivePointsUnlocked() >= kMaxTotalLivePoints) return false;
 
         commitPendingEraseUnlocked();
         eraseGestureActive = false;
@@ -365,16 +371,21 @@ public:
         const float ox = isFin(offsetX) ? offsetX : 0.0f;
         const float oy = isFin(offsetY) ? offsetY : 0.0f;
         const float invScale = 1.0f / safeScale;
-        const float safeWidth = clampf(baseWidthPx, 1.5f, 120.0f);
+
+        // Always clamp cleanly into A4 page so pen works on every single touch
+        const float wx = clampf((sx - ox) * invScale, 0.0f, pageW);
+        const float wy = clampf((sy - oy) * invScale, 0.0f, pageH);
+
+        const float safeWidthW = clampf(baseWidthWorld, 1.0f, 160.0f);
         const float safeWet = clampf(wetness, 0.0f, 1.0f);
-
-        const float wx = (sx - ox) * invScale;
-        const float wy = (sy - oy) * invScale;
-        const float startScreenR = std::max(0.75f, safeWidth * 0.5f * (1.0f + 0.14f * safeWet));
-        const float startWorldR = startScreenR * invScale;
         const int normType = (type == 1) ? 1 : 0;
-        const uint64_t strokeId = nextStrokeId++;
 
+        // True world radius — exact proportional scaling with zoom!
+        const float startWorldR = (normType == 1)
+            ? std::max(1.0f, safeWidthW * 0.5f)
+            : std::max(0.6f, safeWidthW * 0.5f);
+
+        const uint64_t strokeId = nextStrokeId++;
         try {
             InkStroke s;
             s.id = strokeId;
@@ -384,47 +395,47 @@ public:
             s.pts.reserve(128);
             s.pts.push_back({wx, wy, startWorldR});
             expandBounds(s, wx, wy, startWorldR);
-
             strokes.push_back(std::move(s));
-        } catch (const std::bad_alloc&) {
+        } catch (...) {
             active = false;
-            activeStrokeId = 0;
-            return;
+            return false;
         }
 
         UndoEntry u;
         u.kind = UndoKind::ADD_STROKE;
         u.strokeId = strokeId;
-        pushUndo(std::move(u));
+        pushUndoUnlocked(std::move(u));
 
         active = true;
         activeStrokeId = strokeId;
-        smoothX = wx;
-        smoothY = wy;
-        prevMidX = wx;
-        prevMidY = wy;
-        prevMidR = startWorldR;
+        smoothX = wx; smoothY = wy;
+        prevMidX = wx; prevMidY = wy; prevMidR = startWorldR;
         lastRadius = startWorldR;
         lastTimeMs = timeMs;
 
         AndroidBitmapInfo info{};
         uint8_t* base = nullptr;
         if (lock(env, bitmap, info, base)) {
-            const float aa = (normType == 1) ? 1.05f : (0.95f + safeWet * 0.45f);
-            drawCapsule(base, info, sx, sy, startScreenR, sx, sy, startScreenR, color, normType == 1, aa);
+            const ClipRect clip = computePageClip(info, pageW, pageH, safeScale, ox, oy);
+            const float drawX = wx * safeScale + ox;
+            const float drawY = wy * safeScale + oy;
+            const float drawR = startWorldR * safeScale;
+            const float aa = (normType == 1) ? 1.05f : (1.0f + safeWet * 0.4f);
+            drawCapsule(base, info, clip, drawX, drawY, drawR, drawX, drawY, drawR, color, normType == 1, aa);
             AndroidBitmap_unlockPixels(env, bitmap);
         }
+        return true;
     }
 
     void moveStroke(
             JNIEnv* env, jobject bitmap,
             float sx, float sy, int64_t timeMs,
-            float baseWidthPx, float wetness,
+            float baseWidthWorld, float wetness,
             float viewScale, float offsetX, float offsetY) {
 
         if (!isFin(sx) || !isFin(sy)) return;
         std::lock_guard<std::mutex> guard(mtx);
-        if (!active || strokes.empty()) return;
+        if (!active || strokes.empty() || strokes.back().id != activeStrokeId) return;
 
         InkStroke& s = strokes.back();
         if (s.pts.size() >= kMaxPointsPerStroke) return;
@@ -433,32 +444,22 @@ public:
         const float ox = isFin(offsetX) ? offsetX : 0.0f;
         const float oy = isFin(offsetY) ? offsetY : 0.0f;
         const float invScale = 1.0f / safeScale;
-        const float safeWidth = clampf(baseWidthPx, 1.5f, 120.0f);
+
+        const float wx = clampf((sx - ox) * invScale, 0.0f, pageW);
+        const float wy = clampf((sy - oy) * invScale, 0.0f, pageH);
+
+        if (std::hypot((wx - smoothX) * safeScale, (wy - smoothY) * safeScale) < 0.7f) return;
+
+        const float nx = clampf(smoothX * 0.35f + wx * 0.65f, 0.0f, pageW);
+        const float ny = clampf(smoothY * 0.35f + wy * 0.65f, 0.0f, pageH);
+
+        const float safeWidthW = clampf(baseWidthWorld, 1.0f, 160.0f);
         const float safeWet = clampf(wetness, 0.0f, 1.0f);
-
-        const float wx = (sx - ox) * invScale;
-        const float wy = (sy - oy) * invScale;
-
-        const float moveScreen = std::hypot((wx - smoothX) * safeScale, (wy - smoothY) * safeScale);
-        if (!isFin(moveScreen) || moveScreen < 0.75f) return;
-
-        const float nx = smoothX * 0.40f + wx * 0.60f;
-        const float ny = smoothY * 0.40f + wy * 0.60f;
-
-        const float dt = std::max(1.0f, static_cast<float>(timeMs - lastTimeMs));
-        const float velPxPerMs = std::hypot((nx - smoothX) * safeScale, (ny - smoothY) * safeScale) / dt;
-
         const bool isEraser = (s.type == 1);
-        float nr = lastRadius;
-        if (isEraser) {
-            nr = std::max(1.0f, safeWidth * 0.5f) * invScale;
-        } else {
-            // Wetness 0 = crisp uniform rounded gel-ink; high wetness = glossy fuller slow-ink flow
-            const float speedMod = clampf(1.20f - velPxPerMs * 0.14f, 0.78f, 1.20f);
-            const float flowMult = 1.0f + (speedMod - 1.0f) * safeWet;
-            const float targetWorldR = std::max(0.75f, safeWidth * 0.5f * flowMult) * invScale;
-            nr = lastRadius * 0.46f + targetWorldR * 0.54f;
-        }
+
+        // Fixed world radius so annotation ratio stays exact at every zoom level
+        const float targetWorldR = isEraser ? std::max(1.0f, safeWidthW * 0.5f) : std::max(0.6f, safeWidthW * 0.5f);
+        const float nr = lastRadius * 0.5f + targetWorldR * 0.5f;
 
         const float ax = prevMidX, ay = prevMidY, ar = prevMidR;
         const float cx = smoothX, cy = smoothY, cr = lastRadius;
@@ -467,92 +468,77 @@ public:
         const float br = 0.5f * (lastRadius + nr);
 
         const float chordPx = std::hypot((bx - ax) * safeScale, (by - ay) * safeScale);
-        const int steps = std::clamp(static_cast<int>(std::ceil(chordPx / 3.5f)), 2, 10);
+        const int steps = std::clamp(static_cast<int>(std::ceil(chordPx / 3.5f)), 2, 12);
 
         AndroidBitmapInfo info{};
         uint8_t* base = nullptr;
         const bool locked = lock(env, bitmap, info, base);
-        const float aa = isEraser ? 1.05f : (0.95f + safeWet * 0.45f);
+        const ClipRect clip = locked ? computePageClip(info, pageW, pageH, safeScale, ox, oy) : ClipRect{};
+        const float aa = isEraser ? 1.05f : (1.0f + safeWet * 0.4f);
 
         try {
             for (int k = 1; k <= steps; ++k) {
                 if (s.pts.size() >= kMaxPointsPerStroke) break;
                 const float t = static_cast<float>(k) / static_cast<float>(steps);
                 const float mt = 1.0f - t;
-                const float px = mt * mt * ax + 2.0f * mt * t * cx + t * t * bx;
-                const float py = mt * mt * ay + 2.0f * mt * t * cy + t * t * by;
+                const float px = clampf(mt * mt * ax + 2.0f * mt * t * cx + t * t * bx, 0.0f, pageW);
+                const float py = clampf(mt * mt * ay + 2.0f * mt * t * cy + t * t * by, 0.0f, pageH);
                 const float pr = mt * mt * ar + 2.0f * mt * t * cr + t * t * br;
 
                 const InkPoint prev = s.pts.back();
                 s.pts.push_back({px, py, pr});
                 expandBounds(s, px, py, pr);
 
-                if (locked) {
+                if (locked && !clip.empty()) {
                     drawCapsule(
-                        base, info,
+                        base, info, clip,
                         prev.wx * safeScale + ox, prev.wy * safeScale + oy, prev.wr * safeScale,
                         px * safeScale + ox, py * safeScale + oy, pr * safeScale,
                         s.color, isEraser, aa
                     );
                 }
             }
-        } catch (const std::bad_alloc&) {
-            // Stop adding points safely without crashing
-        }
+        } catch (...) {}
 
-        if (locked) {
-            AndroidBitmap_unlockPixels(env, bitmap);
-        }
+        if (locked) AndroidBitmap_unlockPixels(env, bitmap);
 
-        prevMidX = bx;
-        prevMidY = by;
-        prevMidR = br;
-        smoothX = nx;
-        smoothY = ny;
+        prevMidX = bx; prevMidY = by; prevMidR = br;
+        smoothX = nx; smoothY = ny;
         lastRadius = nr;
         lastTimeMs = timeMs;
     }
 
     void endStroke(JNIEnv* env, jobject bitmap, float viewScale, float offsetX, float offsetY) {
         std::lock_guard<std::mutex> guard(mtx);
-        if (!active || strokes.empty()) return;
+        if (!active) return;
         active = false;
-        activeStrokeId = 0;
+        if (strokes.empty() || strokes.back().id != activeStrokeId) return;
 
         InkStroke& s = strokes.back();
-        if (s.pts.empty()) return;
-
-        // Avoid adding a duplicate endpoint for single-tap dots
         const InkPoint prev = s.pts.back();
-        const float distFromPrev = std::hypot(smoothX - prev.wx, smoothY - prev.wy);
-        if (s.pts.size() == 1 && distFromPrev < 0.05f) {
-            return;
-        }
+        if (std::hypot(smoothX - prev.wx, smoothY - prev.wy) < 0.05f) return;
 
-        const bool isEraser = (s.type == 1);
         const float safeScale = safeScaleVal(viewScale);
         const float ox = isFin(offsetX) ? offsetX : 0.0f;
         const float oy = isFin(offsetY) ? offsetY : 0.0f;
-        const float endR = isEraser ? lastRadius : (lastRadius * (1.0f - 0.08f * clampf(s.wetness, 0.0f, 1.0f)));
 
         try {
             if (s.pts.size() < kMaxPointsPerStroke) {
-                s.pts.push_back({smoothX, smoothY, endR});
-                expandBounds(s, smoothX, smoothY, endR);
+                s.pts.push_back({smoothX, smoothY, lastRadius});
+                expandBounds(s, smoothX, smoothY, lastRadius);
             }
-        } catch (const std::bad_alloc&) {
-            // Keep existing stroke safely
-        }
+        } catch (...) {}
 
         AndroidBitmapInfo info{};
         uint8_t* base = nullptr;
         if (lock(env, bitmap, info, base)) {
-            const float aa = isEraser ? 1.05f : (0.95f + clampf(s.wetness, 0.0f, 1.0f) * 0.45f);
+            const ClipRect clip = computePageClip(info, pageW, pageH, safeScale, ox, oy);
+            const float aa = (s.type == 1) ? 1.05f : (1.0f + clampf(s.wetness, 0.0f, 1.0f) * 0.4f);
             drawCapsule(
-                base, info,
+                base, info, clip,
                 prev.wx * safeScale + ox, prev.wy * safeScale + oy, prev.wr * safeScale,
-                smoothX * safeScale + ox, smoothY * safeScale + oy, endR * safeScale,
-                s.color, isEraser, aa
+                smoothX * safeScale + ox, smoothY * safeScale + oy, lastRadius * safeScale,
+                s.color, s.type == 1, aa
             );
             AndroidBitmap_unlockPixels(env, bitmap);
         }
@@ -560,17 +546,13 @@ public:
 
     void cancelStroke(JNIEnv* env, jobject bitmap, float viewScale, float offsetX, float offsetY) {
         std::lock_guard<std::mutex> guard(mtx);
-        if (active && !strokes.empty()) {
-            const uint64_t poppedId = strokes.back().id;
+        if (active && !strokes.empty() && strokes.back().id == activeStrokeId) {
             strokes.pop_back();
-            if (!undoStack.empty() &&
-                undoStack.back().kind == UndoKind::ADD_STROKE &&
-                undoStack.back().strokeId == poppedId) {
+            if (!undoStack.empty() && undoStack.back().kind == UndoKind::ADD_STROKE && undoStack.back().strokeId == activeStrokeId) {
                 undoStack.pop_back();
             }
         }
         active = false;
-        activeStrokeId = 0;
         renderAllUnlocked(env, bitmap, viewScale, offsetX, offsetY);
     }
 
@@ -586,39 +568,31 @@ public:
         eraseGestureActive = false;
     }
 
-    bool eraseStrokeAt(
-            JNIEnv* env, jobject bitmap,
-            float sx, float sy, float eraserWidthPx,
-            float viewScale, float offsetX, float offsetY) {
-
+    bool eraseStrokeAt(JNIEnv* env, jobject bitmap, float sx, float sy, float eraserWidthWorld, float viewScale, float offsetX, float offsetY) {
         if (!isFin(sx) || !isFin(sy)) return false;
         std::lock_guard<std::mutex> guard(mtx);
+        if (strokes.empty()) return false;
 
         const float safeScale = safeScaleVal(viewScale);
         const float ox = isFin(offsetX) ? offsetX : 0.0f;
         const float oy = isFin(offsetY) ? offsetY : 0.0f;
         const float invScale = 1.0f / safeScale;
-        const float wx = (sx - ox) * invScale;
-        const float wy = (sy - oy) * invScale;
-        const float hitR = clampf(eraserWidthPx * 0.5f, 6.0f, 120.0f) * invScale;
+
+        const float wx = clampf((sx - ox) * invScale, 0.0f, pageW);
+        const float wy = clampf((sy - oy) * invScale, 0.0f, pageH);
+        const float hitR = std::max(clampf(eraserWidthWorld * 0.5f, 4.0f, 120.0f), 8.0f * invScale);
 
         bool removed = false;
         for (int i = static_cast<int>(strokes.size()) - 1; i >= 0; --i) {
             const InkStroke& s = strokes[i];
             if (s.type != 0 || s.pts.empty()) continue;
-
-            if (wx < s.minX - hitR || wx > s.maxX + hitR ||
-                wy < s.minY - hitR || wy > s.maxY + hitR) {
-                continue;
-            }
+            if (wx < s.minX - hitR || wx > s.maxX + hitR || wy < s.minY - hitR || wy > s.maxY + hitR) continue;
 
             bool hit = false;
             if (s.pts.size() == 1) {
                 const InkPoint& p = s.pts[0];
                 const float r = hitR + p.wr;
-                const float dx = wx - p.wx;
-                const float dy = wy - p.wy;
-                hit = (dx * dx + dy * dy <= r * r);
+                hit = ((wx - p.wx) * (wx - p.wx) + (wy - p.wy) * (wy - p.wy) <= r * r);
             } else {
                 for (size_t k = 1; k < s.pts.size(); ++k) {
                     const InkPoint& a = s.pts[k - 1];
@@ -630,42 +604,18 @@ public:
                     }
                 }
             }
-
             if (hit) {
                 try {
-                    RemovedStroke rec;
-                    rec.index = static_cast<size_t>(i);
-                    rec.stroke = std::move(strokes[i]);
+                    RemovedStroke rec{static_cast<size_t>(i), std::move(strokes[i])};
                     pendingErase.push_back(std::move(rec));
-                } catch (const std::bad_alloc&) {
-                    // Proceed erasing cleanly without undo record if OOM
-                }
+                } catch (...) {}
                 strokes.erase(strokes.begin() + i);
                 removed = true;
             }
         }
 
         if (removed) {
-            bool hasPen = false;
-            for (const auto& s : strokes) {
-                if (s.type == 0) { hasPen = true; break; }
-            }
-            if (!hasPen && !strokes.empty()) {
-                for (int i = static_cast<int>(strokes.size()) - 1; i >= 0; --i) {
-                    try {
-                        RemovedStroke rec;
-                        rec.index = static_cast<size_t>(i);
-                        rec.stroke = std::move(strokes[i]);
-                        pendingErase.push_back(std::move(rec));
-                    } catch (const std::bad_alloc&) {
-                        break;
-                    }
-                }
-                strokes.clear();
-            }
-            if (!eraseGestureActive) {
-                commitPendingEraseUnlocked();
-            }
+            if (!eraseGestureActive) commitPendingEraseUnlocked();
             renderAllUnlocked(env, bitmap, viewScale, offsetX, offsetY);
         }
         return removed;
@@ -676,57 +626,29 @@ public:
         commitPendingEraseUnlocked();
         eraseGestureActive = false;
         active = false;
-        activeStrokeId = 0;
-
         if (undoStack.empty()) return false;
 
         UndoEntry entry = std::move(undoStack.back());
         undoStack.pop_back();
 
-        switch (entry.kind) {
-            case UndoKind::ADD_STROKE: {
-                for (int i = static_cast<int>(strokes.size()) - 1; i >= 0; --i) {
-                    if (strokes[i].id == entry.strokeId) {
-                        strokes.erase(strokes.begin() + i);
-                        break;
-                    }
+        if (entry.kind == UndoKind::ADD_STROKE) {
+            for (int i = static_cast<int>(strokes.size()) - 1; i >= 0; --i) {
+                if (strokes[i].id == entry.strokeId) {
+                    strokes.erase(strokes.begin() + i);
+                    break;
                 }
-                break;
             }
-            case UndoKind::ERASE_STROKE: {
-                for (auto it = entry.removed.rbegin(); it != entry.removed.rend(); ++it) {
-                    try {
-                        const size_t pos = std::min(it->index, strokes.size());
-                        strokes.insert(strokes.begin() + static_cast<std::ptrdiff_t>(pos), std::move(it->stroke));
-                    } catch (const std::bad_alloc&) {
-                        break;
-                    }
-                }
-                break;
+        } else if (entry.kind == UndoKind::ERASE_STROKE) {
+            for (auto it = entry.removed.rbegin(); it != entry.removed.rend(); ++it) {
+                const size_t pos = std::min(it->index, strokes.size());
+                strokes.insert(strokes.begin() + static_cast<std::ptrdiff_t>(pos), std::move(it->stroke));
             }
-            case UndoKind::CLEAR_ALL: {
-                strokes = std::move(entry.cleared);
-                break;
-            }
+        } else if (entry.kind == UndoKind::CLEAR_ALL) {
+            strokes = std::move(entry.cleared);
         }
 
         renderAllUnlocked(env, bitmap, viewScale, offsetX, offsetY);
         return true;
-    }
-
-    bool canUndo() {
-        std::lock_guard<std::mutex> guard(mtx);
-        return !undoStack.empty() || !pendingErase.empty();
-    }
-
-    int getStrokeCount() {
-        std::lock_guard<std::mutex> guard(mtx);
-        return static_cast<int>(strokes.size());
-    }
-
-    void renderAll(JNIEnv* env, jobject bitmap, float viewScale, float offsetX, float offsetY) {
-        std::lock_guard<std::mutex> guard(mtx);
-        renderAllUnlocked(env, bitmap, viewScale, offsetX, offsetY);
     }
 
     void clearAll(JNIEnv* env, jobject bitmap) {
@@ -734,16 +656,13 @@ public:
         commitPendingEraseUnlocked();
         eraseGestureActive = false;
         active = false;
-        activeStrokeId = 0;
-
         if (!strokes.empty()) {
             UndoEntry e;
             e.kind = UndoKind::CLEAR_ALL;
             e.cleared = std::move(strokes);
             strokes.clear();
-            pushUndo(std::move(e));
+            pushUndoUnlocked(std::move(e));
         }
-
         AndroidBitmapInfo info{};
         uint8_t* base = nullptr;
         if (lock(env, bitmap, info, base)) {
@@ -752,42 +671,22 @@ public:
         }
     }
 
-    bool getInkBounds(float viewScale, float offsetX, float offsetY, bool worldSpace, float out[4]) {
+    bool getInkBounds(float out[4]) {
         std::lock_guard<std::mutex> guard(mtx);
         bool found = false;
-        float minX = 0.0f, minY = 0.0f, maxX = 0.0f, maxY = 0.0f;
-
+        float minX = 0, minY = 0, maxX = 0, maxY = 0;
         for (const auto& s : strokes) {
             if (s.type != 0 || s.pts.empty()) continue;
             if (!found) {
-                minX = s.minX;
-                minY = s.minY;
-                maxX = s.maxX;
-                maxY = s.maxY;
+                minX = s.minX; maxX = s.maxX; minY = s.minY; maxY = s.maxY;
                 found = true;
             } else {
-                minX = std::min(minX, s.minX);
-                minY = std::min(minY, s.minY);
-                maxX = std::max(maxX, s.maxX);
-                maxY = std::max(maxY, s.maxY);
+                minX = std::min(minX, s.minX); maxX = std::max(maxX, s.maxX);
+                minY = std::min(minY, s.minY); maxY = std::max(maxY, s.maxY);
             }
         }
-
         if (!found) return false;
-        if (worldSpace) {
-            out[0] = minX;
-            out[1] = minY;
-            out[2] = maxX;
-            out[3] = maxY;
-        } else {
-            const float safeScale = safeScaleVal(viewScale);
-            const float ox = isFin(offsetX) ? offsetX : 0.0f;
-            const float oy = isFin(offsetY) ? offsetY : 0.0f;
-            out[0] = minX * safeScale + ox;
-            out[1] = minY * safeScale + oy;
-            out[2] = maxX * safeScale + ox;
-            out[3] = maxY * safeScale + oy;
-        }
+        out[0] = minX; out[1] = minY; out[2] = maxX; out[3] = maxY;
         return true;
     }
 };
@@ -796,125 +695,89 @@ public:
 
 extern "C" {
 
-JNIEXPORT jlong JNICALL
-Java_com_floatink_pro_InkNative_nativeCreate(JNIEnv*, jobject) {
-    try {
-        return reinterpret_cast<jlong>(new InkEngine());
-    } catch (...) {
-        return 0L;
-    }
+JNIEXPORT jlong JNICALL Java_com_floatink_pro_InkNative_nativeCreate(JNIEnv*, jobject) {
+    try { return reinterpret_cast<jlong>(new InkEngine()); } catch (...) { return 0L; }
 }
-
-JNIEXPORT void JNICALL
-Java_com_floatink_pro_InkNative_nativeDestroy(JNIEnv*, jobject, jlong ptr) {
-    if (ptr == 0L) return;
+JNIEXPORT void JNICALL Java_com_floatink_pro_InkNative_nativeDestroy(JNIEnv*, jobject, jlong ptr) {
     delete reinterpret_cast<InkEngine*>(ptr);
 }
-
-JNIEXPORT void JNICALL
-Java_com_floatink_pro_InkNative_nativeBeginStroke(
-        JNIEnv* env, jobject, jlong ptr, jobject bitmap,
-        jint type, jint color, jfloat sx, jfloat sy, jlong timeMs,
-        jfloat baseWidthPx, jfloat wetness, jfloat viewScale, jfloat offsetX, jfloat offsetY) {
+JNIEXPORT void JNICALL Java_com_floatink_pro_InkNative_nativeConfigureLayout(JNIEnv*, jobject, jlong ptr, jfloat w, jfloat h, jfloat g, jint n) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
-    if (eng) eng->beginStroke(env, bitmap, type, static_cast<uint32_t>(color), sx, sy, timeMs, baseWidthPx, wetness, viewScale, offsetX, offsetY);
+    if (eng) eng->configureLayout(w, h, g, n);
 }
-
-JNIEXPORT void JNICALL
-Java_com_floatink_pro_InkNative_nativeMoveStroke(
-        JNIEnv* env, jobject, jlong ptr, jobject bitmap,
-        jfloat sx, jfloat sy, jlong timeMs,
-        jfloat baseWidthPx, jfloat wetness, jfloat viewScale, jfloat offsetX, jfloat offsetY) {
+JNIEXPORT jint JNICALL Java_com_floatink_pro_InkNative_nativeGetPageCount(JNIEnv*, jobject, jlong) { return 1; }
+JNIEXPORT jint JNICALL Java_com_floatink_pro_InkNative_nativeAddPage(JNIEnv*, jobject, jlong, jint) { return -1; }
+JNIEXPORT jboolean JNICALL Java_com_floatink_pro_InkNative_nativeDeletePage(JNIEnv*, jobject, jlong, jobject, jint, jfloat, jfloat, jfloat) { return JNI_FALSE; }
+JNIEXPORT jboolean JNICALL Java_com_floatink_pro_InkNative_nativeClearPage(JNIEnv* env, jobject, jlong ptr, jobject bmp, jint, jfloat, jfloat, jfloat) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
-    if (eng) eng->moveStroke(env, bitmap, sx, sy, timeMs, baseWidthPx, wetness, viewScale, offsetX, offsetY);
+    if (eng) eng->clearAll(env, bmp);
+    return JNI_TRUE;
 }
-
-JNIEXPORT void JNICALL
-Java_com_floatink_pro_InkNative_nativeEndStroke(
-        JNIEnv* env, jobject, jlong ptr, jobject bitmap,
-        jfloat viewScale, jfloat offsetX, jfloat offsetY) {
+JNIEXPORT jboolean JNICALL Java_com_floatink_pro_InkNative_nativeBeginStroke(
+        JNIEnv* env, jobject, jlong ptr, jobject bmp, jint type, jint color,
+        jfloat sx, jfloat sy, jlong timeMs, jfloat widthW, jfloat wet, jfloat scale, jfloat ox, jfloat oy) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
-    if (eng) eng->endStroke(env, bitmap, viewScale, offsetX, offsetY);
+    return (eng && eng->beginStroke(env, bmp, type, static_cast<uint32_t>(color), sx, sy, timeMs, widthW, wet, scale, ox, oy)) ? JNI_TRUE : JNI_FALSE;
 }
-
-JNIEXPORT void JNICALL
-Java_com_floatink_pro_InkNative_nativeCancelStroke(
-        JNIEnv* env, jobject, jlong ptr, jobject bitmap,
-        jfloat viewScale, jfloat offsetX, jfloat offsetY) {
+JNIEXPORT void JNICALL Java_com_floatink_pro_InkNative_nativeMoveStroke(
+        JNIEnv* env, jobject, jlong ptr, jobject bmp,
+        jfloat sx, jfloat sy, jlong timeMs, jfloat widthW, jfloat wet, jfloat scale, jfloat ox, jfloat oy) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
-    if (eng) eng->cancelStroke(env, bitmap, viewScale, offsetX, offsetY);
+    if (eng) eng->moveStroke(env, bmp, sx, sy, timeMs, widthW, wet, scale, ox, oy);
 }
-
-JNIEXPORT void JNICALL
-Java_com_floatink_pro_InkNative_nativeBeginEraseGesture(JNIEnv*, jobject, jlong ptr) {
+JNIEXPORT void JNICALL Java_com_floatink_pro_InkNative_nativeEndStroke(
+        JNIEnv* env, jobject, jlong ptr, jobject bmp, jfloat scale, jfloat ox, jfloat oy) {
+    auto* eng = reinterpret_cast<InkEngine*>(ptr);
+    if (eng) eng->endStroke(env, bmp, scale, ox, oy);
+}
+JNIEXPORT void JNICALL Java_com_floatink_pro_InkNative_nativeCancelStroke(
+        JNIEnv* env, jobject, jlong ptr, jobject bmp, jfloat scale, jfloat ox, jfloat oy) {
+    auto* eng = reinterpret_cast<InkEngine*>(ptr);
+    if (eng) eng->cancelStroke(env, bmp, scale, ox, oy);
+}
+JNIEXPORT void JNICALL Java_com_floatink_pro_InkNative_nativeBeginEraseGesture(JNIEnv*, jobject, jlong ptr) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
     if (eng) eng->beginEraseGesture();
 }
-
-JNIEXPORT void JNICALL
-Java_com_floatink_pro_InkNative_nativeEndEraseGesture(JNIEnv*, jobject, jlong ptr) {
+JNIEXPORT void JNICALL Java_com_floatink_pro_InkNative_nativeEndEraseGesture(JNIEnv*, jobject, jlong ptr) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
     if (eng) eng->endEraseGesture();
 }
-
-JNIEXPORT jboolean JNICALL
-Java_com_floatink_pro_InkNative_nativeEraseStrokeAt(
-        JNIEnv* env, jobject, jlong ptr, jobject bitmap,
-        jfloat sx, jfloat sy, jfloat eraserWidthPx,
-        jfloat viewScale, jfloat offsetX, jfloat offsetY) {
+JNIEXPORT jboolean JNICALL Java_com_floatink_pro_InkNative_nativeEraseStrokeAt(
+        JNIEnv* env, jobject, jlong ptr, jobject bmp, jfloat sx, jfloat sy, jfloat widthW, jfloat scale, jfloat ox, jfloat oy) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
-    if (!eng) return JNI_FALSE;
-    return eng->eraseStrokeAt(env, bitmap, sx, sy, eraserWidthPx, viewScale, offsetX, offsetY) ? JNI_TRUE : JNI_FALSE;
+    return (eng && eng->eraseStrokeAt(env, bmp, sx, sy, widthW, scale, ox, oy)) ? JNI_TRUE : JNI_FALSE;
 }
-
-JNIEXPORT jboolean JNICALL
-Java_com_floatink_pro_InkNative_nativeUndo(
-        JNIEnv* env, jobject, jlong ptr, jobject bitmap,
-        jfloat viewScale, jfloat offsetX, jfloat offsetY) {
+JNIEXPORT jboolean JNICALL Java_com_floatink_pro_InkNative_nativeUndo(
+        JNIEnv* env, jobject, jlong ptr, jobject bmp, jfloat scale, jfloat ox, jfloat oy) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
-    if (!eng) return JNI_FALSE;
-    return eng->undo(env, bitmap, viewScale, offsetX, offsetY) ? JNI_TRUE : JNI_FALSE;
+    return (eng && eng->undo(env, bmp, scale, ox, oy)) ? JNI_TRUE : JNI_FALSE;
 }
-
-JNIEXPORT jboolean JNICALL
-Java_com_floatink_pro_InkNative_nativeCanUndo(JNIEnv*, jobject, jlong ptr) {
+JNIEXPORT jboolean JNICALL Java_com_floatink_pro_InkNative_nativeCanUndo(JNIEnv*, jobject, jlong ptr) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
-    return (eng && eng->canUndo()) ? JNI_TRUE : JNI_FALSE;
+    return (eng && (!eng->undoStack.empty() || !eng->pendingErase.empty())) ? JNI_TRUE : JNI_FALSE;
 }
-
-JNIEXPORT jint JNICALL
-Java_com_floatink_pro_InkNative_nativeGetStrokeCount(JNIEnv*, jobject, jlong ptr) {
+JNIEXPORT jint JNICALL Java_com_floatink_pro_InkNative_nativeGetStrokeCount(JNIEnv*, jobject, jlong ptr, jint) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
-    return eng ? static_cast<jint>(eng->getStrokeCount()) : 0;
+    return eng ? static_cast<jint>(eng->strokes.size()) : 0;
 }
-
-JNIEXPORT void JNICALL
-Java_com_floatink_pro_InkNative_nativeRenderAll(
-        JNIEnv* env, jobject, jlong ptr, jobject bitmap,
-        jfloat viewScale, jfloat offsetX, jfloat offsetY) {
+JNIEXPORT void JNICALL Java_com_floatink_pro_InkNative_nativeRenderAll(
+        JNIEnv* env, jobject, jlong ptr, jobject bmp, jfloat scale, jfloat ox, jfloat oy) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
-    if (eng) eng->renderAll(env, bitmap, viewScale, offsetX, offsetY);
+    if (eng) eng->renderAll(env, bmp, scale, ox, oy);
 }
-
-JNIEXPORT void JNICALL
-Java_com_floatink_pro_InkNative_nativeClearAll(
-        JNIEnv* env, jobject, jlong ptr, jobject bitmap) {
+JNIEXPORT void JNICALL Java_com_floatink_pro_InkNative_nativeClearAll(JNIEnv* env, jobject, jlong ptr, jobject bmp) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
-    if (eng) eng->clearAll(env, bitmap);
+    if (eng) eng->clearAll(env, bmp);
 }
-
-JNIEXPORT jboolean JNICALL
-Java_com_floatink_pro_InkNative_nativeGetInkBounds(
-        JNIEnv* env, jobject, jlong ptr,
-        jfloat viewScale, jfloat offsetX, jfloat offsetY,
-        jboolean worldSpace, jfloatArray outBounds) {
+JNIEXPORT jboolean JNICALL Java_com_floatink_pro_InkNative_nativeGetInkBounds(
+        JNIEnv* env, jobject, jlong ptr, jint, jfloat, jfloat, jfloat, jboolean, jfloatArray outBounds) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
     if (!eng || !outBounds || env->GetArrayLength(outBounds) < 4) return JNI_FALSE;
-    float vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (!eng->getInkBounds(viewScale, offsetX, offsetY, worldSpace == JNI_TRUE, vals)) return JNI_FALSE;
+    float vals[4] = {0, 0, 0, 0};
+    if (!eng->getInkBounds(vals)) return JNI_FALSE;
     env->SetFloatArrayRegion(outBounds, 0, 4, vals);
     return JNI_TRUE;
 }
 
 } // extern "C"
-
