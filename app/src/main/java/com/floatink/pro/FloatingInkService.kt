@@ -15,10 +15,12 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
@@ -48,6 +50,7 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -79,10 +82,30 @@ class FloatingInkService : Service() {
     companion object {
         const val ACTION_CAPTURE_RESULT = "com.floatink.pro.CAPTURE_RESULT"
         const val ACTION_CAPTURE_CANCELLED = "com.floatink.pro.CAPTURE_CANCELLED"
+        const val ACTION_STOP = "com.floatink.pro.STOP"
+        const val ACTION_APPLY_PREFS = "com.floatink.pro.APPLY_PREFS"
+        const val ACTION_OPEN_GOOGLE = "com.floatink.pro.OPEN_GOOGLE"
+        const val ACTION_RESET_BOARD = "com.floatink.pro.RESET_BOARD"
+        const val ACTION_RESIZE_PRESET = "com.floatink.pro.RESIZE_PRESET"
+
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
+        const val EXTRA_PRESET = "preset"
+
         private const val NOTIF_ID = 101
         private const val CHANNEL_ID = "floatink_channel"
+        private const val GOOGLE_HOME_URL = "https://www.google.com"
+        private const val GOOGLE_IMAGES_URL = "https://www.google.com/imghp?hl=en"
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+    }
+
+    private enum class CapturePurpose {
+        NONE,
+        CROP_TO_GALLERY,
+        GOOGLE_SEARCH_SCREEN
     }
 
     private lateinit var prefs: SharedPreferences
@@ -99,17 +122,18 @@ class FloatingInkService : Service() {
     private lateinit var inkView: InkCanvasView
     private lateinit var barContainer: LinearLayout
     private lateinit var barLayoutParams: FrameLayout.LayoutParams
-    private lateinit var showUiDot: TextView
     private val resizeViews = mutableListOf<View>()
 
-    // Minimize bubble (0.5cm visible dot inside ~0.9cm invisible touch box)
+    // Minimize bubble (0.5cm visible dot inside ~0.9cm touch target)
     private lateinit var miniContainer: FrameLayout
     private lateinit var miniDot: View
     private lateinit var miniParams: WindowManager.LayoutParams
 
-    // Touch-lock unlock pill
-    private lateinit var lockPill: TextView
-    private lateinit var lockParams: WindowManager.LayoutParams
+    // Combined Hide UI + Tala (Lock) Bubble (own window so it always receives touch!)
+    private lateinit var uiBubble: TextView
+    private lateinit var uiBubbleParams: WindowManager.LayoutParams
+    private var isUiBubbleAdded = false
+    private var hideHintShown = false
 
     // Lazy floating Google Search tab
     private var googleRoot: LinearLayout? = null
@@ -117,11 +141,16 @@ class FloatingInkService : Service() {
     private var googleWebView: WebView? = null
     private var googleSearchInput: EditText? = null
     private var googleProgressBar: ProgressBar? = null
+    private var googleReadyStrip: LinearLayout? = null
+    private var googleReadyLabel: TextView? = null
     private var googleAdded = false
-    private var googleWasOpenBeforeHide = false
+    private var googleWasOpenBeforeCapture = false
     private var googleFocusable = false
+    private var activeFileCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingGoogleImageUri: Uri? = null
+    private var lastGoogleImageUri: Uri? = null
 
-    // Toolbar controls
+    // Toolbar state
     private val penColors = intArrayOf(
         Color.parseColor("#0F172A"),
         Color.parseColor("#0B4FD6"),
@@ -129,8 +158,6 @@ class FloatingInkService : Service() {
     )
     private var selectedPenIndex = 0
     private var lastEraserMode = InkCanvasView.Tool.ERASER_STROKE
-    private var cropSaveTransparent = true
-    private var opacityBeforeCapture = 1.0f
 
     private val pickerHsv = FloatArray(3)
     private val presetSwatches = intArrayOf(
@@ -145,8 +172,8 @@ class FloatingInkService : Service() {
     private lateinit var btnEraser: TextView
     private lateinit var btnUndo: TextView
     private lateinit var btnPan: TextView
+    private lateinit var btnResize: TextView
     private lateinit var btnGoogle: TextView
-    private lateinit var btnLock: TextView
     private lateinit var btnMore: TextView
 
     // Sub-bars
@@ -168,8 +195,7 @@ class FloatingInkService : Service() {
 
     private lateinit var lblOpacity: TextView
     private lateinit var seekOpacity: SeekBar
-    private lateinit var btnClearCaptured: TextView
-    private lateinit var btnCropBg: TextView
+    private lateinit var lblPageBadge: TextView
 
     private lateinit var lblPickerTitle: TextView
     private lateinit var pickerPreviewDot: View
@@ -184,12 +210,14 @@ class FloatingInkService : Service() {
     private var isExpanded = false
     private var isAddedMini = false
     private var isAddedExpanded = false
-    private var isAddedLock = false
+    private var isResizeMode = false
     private var isTouchLocked = false
     private var isUiHidden = false
 
     // MediaProjection capture resources
     private var captureInProgress = false
+    private var capturePurpose = CapturePurpose.NONE
+    private var pendingCropRect: Rect? = null
     private var activeProjection: MediaProjection? = null
     private var activeVirtualDisplay: VirtualDisplay? = null
     private var activeImageReader: ImageReader? = null
@@ -200,6 +228,7 @@ class FloatingInkService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         prefs = getSharedPreferences("floatink_prefs", MODE_PRIVATE)
         loadPrefs()
 
@@ -220,7 +249,7 @@ class FloatingInkService : Service() {
 
         buildExpandedView()
         buildMiniBubble()
-        buildLockPill()
+        buildCombinedUiBubble()
         showExpanded()
     }
 
@@ -231,6 +260,32 @@ class FloatingInkService : Service() {
         }
 
         when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+            }
+            ACTION_APPLY_PREFS -> {
+                applyPrefsLive()
+            }
+            ACTION_OPEN_GOOGLE -> {
+                if (isTouchLocked) setTouchLock(false)
+                if (!isExpanded) showExpanded()
+                if (isUiHidden) setUiHidden(false)
+                if (!googleAdded) openGoogleTab()
+            }
+            ACTION_RESET_BOARD -> {
+                if (isTouchLocked) setTouchLock(false)
+                val targetPages = prefs.getInt("default_pages", InkCanvasView.DEFAULT_PAGES).coerceIn(1, 20)
+                inkView.clearAll()
+                inkView.configureInitialPages(targetPages)
+                inkView.resetView()
+                updatePageBadge(inkView.getCurrentPageIndex() + 1, inkView.getPageCount())
+                showToast("Board reset — $targetPages A4 pages ready")
+            }
+            ACTION_RESIZE_PRESET -> {
+                val preset = intent.getStringExtra(EXTRA_PRESET) ?: "full"
+                if (!isExpanded) showExpanded()
+                applyWindowPreset(preset, save = true)
+            }
             ACTION_CAPTURE_RESULT -> {
                 val code = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
@@ -242,11 +297,11 @@ class FloatingInkService : Service() {
                 if (code == Activity.RESULT_OK && data != null) {
                     performOneShotCapture(code, data)
                 } else {
-                    restoreAfterCaptureCancelled("Capture cancel hua")
+                    restoreAfterCapture("Capture cancel hua")
                 }
             }
             ACTION_CAPTURE_CANCELLED -> {
-                restoreAfterCaptureCancelled("Capture cancel hua")
+                restoreAfterCapture("Capture cancel hua")
             }
             else -> {
                 if (isTouchLocked) {
@@ -273,9 +328,9 @@ class FloatingInkService : Service() {
                 clampMiniPosition()
                 if (isAddedMini) wm.updateViewLayout(miniContainer, miniParams)
             }
-            if (::lockParams.isInitialized) {
-                clampLockPosition()
-                if (isAddedLock) wm.updateViewLayout(lockPill, lockParams)
+            if (::uiBubbleParams.isInitialized) {
+                clampUiBubblePosition()
+                if (isUiBubbleAdded) wm.updateViewLayout(uiBubble, uiBubbleParams)
             }
             googleParams?.let { gp ->
                 clampGoogleParams(gp)
@@ -320,13 +375,40 @@ class FloatingInkService : Service() {
                 .putInt("pen_color_1", penColors[1])
                 .putInt("pen_color_2", penColors[2])
                 .putInt("pen_slot", selectedPenIndex)
-                .putFloat("pen_width_px", inkView.penWidthPx)
+                .putFloat("pen_width_world", inkView.penWidthWorld)
                 .putFloat("pen_wetness", inkView.wetness)
-                .putFloat("eraser_width_px", inkView.eraserWidthPx)
+                .putFloat("eraser_width_world", inkView.eraserWidthWorld)
                 .putFloat("sheet_opacity", inkView.sheetOpacity)
                 .apply()
         } catch (_: Throwable) {}
     }
+
+    private fun applyPrefsLive() {
+        loadPrefs()
+        val savedWidth = prefs.getFloat("pen_width_world", 5.0f).coerceIn(1.5f, 40f)
+        val savedWet = prefs.getFloat("pen_wetness", 0.70f).coerceIn(0f, 1f)
+        val savedEraser = prefs.getFloat("eraser_width_world", 40f).coerceIn(12f, 120f)
+        val savedOpacity = prefs.getFloat("sheet_opacity", 1.0f).coerceIn(0f, 1f)
+
+        inkView.penColor = penColors[selectedPenIndex]
+        inkView.penWidthWorld = savedWidth
+        inkView.wetness = savedWet
+        inkView.eraserWidthWorld = savedEraser
+        inkView.sheetOpacity = savedOpacity
+
+        seekWidth.progress = widthToProgress(savedWidth)
+        lblWidth.text = String.format(Locale.US, "Motai: %.1f", savedWidth)
+        seekWet.progress = (savedWet * 100f).roundToInt().coerceIn(0, 100)
+        lblWet.text = "Wetness: ${seekWet.progress}%"
+        seekAreaSize.progress = (savedEraser.roundToInt() - 12).coerceIn(0, 108)
+        lblAreaSize.text = "Eraser Size: ${savedEraser.roundToInt()}"
+        seekOpacity.progress = (savedOpacity * 100f).roundToInt().coerceIn(0, 100)
+        lblOpacity.text = "Sheet Opacity: ${seekOpacity.progress}%"
+        refreshToolbarState()
+    }
+
+    private fun progressToWidth(p: Int): Float = ((p + 3) * 0.5f).coerceIn(1.5f, 40f)
+    private fun widthToProgress(w: Float): Int = ((w * 2f).roundToInt() - 3).coerceIn(0, 77)
 
     private fun showToast(msg: String) {
         mainHandler.post {
@@ -350,8 +432,8 @@ class FloatingInkService : Service() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_ink)
-            .setContentTitle("FloatInk Pro active hai")
-            .setContentText("Tap karke wapas open karein")
+            .setContentTitle("FloatInk Pro v2.0 active")
+            .setContentText("Control Room kholne ke liye tap karein")
             .setContentIntent(openIntent)
             .setOngoing(true)
             .build()
@@ -379,9 +461,7 @@ class FloatingInkService : Service() {
                 }
                 else -> startForeground(NOTIF_ID, notif)
             }
-        } catch (_: Throwable) {
-            // Safe fallback if system restricts FGS type transition
-        }
+        } catch (_: Throwable) {}
     }
 
     private fun dp(v: Float): Int =
@@ -401,6 +481,12 @@ class FloatingInkService : Service() {
             cornerRadius = dp(radiusDp).toFloat()
             if (strokeDp > 0f) setStroke(max(1, dp(strokeDp)), strokeColor)
         }
+    }
+
+    private fun tintSeekBar(sb: SeekBar, accent: Int) {
+        val csl = ColorStateList.valueOf(accent)
+        sb.progressTintList = csl
+        sb.thumbTintList = csl
     }
 
     private fun makeSmallBtn(
@@ -432,13 +518,34 @@ class FloatingInkService : Service() {
     }
 
     // =========================================================================
-    // 1. EXPANDED RESIZABLE WINDOW & TOOLBAR
+    // 1. EXPANDED WINDOW (A4 CONTINUOUS SHEET + TOGGLE RESIZER)
     // =========================================================================
 
+    private fun computePresetBounds(preset: String): Rect {
+        return when (preset) {
+            "half" -> {
+                val h = (screenH * 0.52f).roundToInt().coerceIn(min(screenH, dp(220f)), screenH)
+                val y = ((screenH - h) / 2).coerceAtLeast(0)
+                Rect(0, y, screenW, y + h)
+            }
+            "compact" -> {
+                val w = (screenW * 0.88f).roundToInt().coerceIn(min(screenW, dp(240f)), screenW)
+                val h = (screenH * 0.44f).roundToInt().coerceIn(min(screenH, dp(220f)), screenH)
+                val x = ((screenW - w) / 2).coerceAtLeast(0)
+                val y = dp(76f).coerceIn(0, (screenH - h).coerceAtLeast(0))
+                Rect(x, y, x + w, y + h)
+            }
+            else -> Rect(0, 0, screenW, screenH)
+        }
+    }
+
     private fun buildExpandedView() {
+        val startPreset = prefs.getString("window_preset", "full") ?: "full"
+        val r = computePresetBounds(startPreset)
+
         expandedParams = WindowManager.LayoutParams(
-            screenW,
-            screenH,
+            r.width(),
+            r.height(),
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -446,28 +553,31 @@ class FloatingInkService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 0
-            y = 0
+            x = r.left
+            y = r.top
         }
 
         expandedRoot = FrameLayout(this)
 
-        val defaultWidth = dp(2.8f).toFloat().coerceIn(2f, 40f)
-        val savedWidth = prefs.getFloat("pen_width_px", defaultWidth).coerceIn(2f, 40f)
-        val savedWet = prefs.getFloat("pen_wetness", 0.85f).coerceIn(0f, 1f)
-        val savedEraser = prefs.getFloat("eraser_width_px", dp(20f).toFloat()).coerceIn(12f, 96f)
+        val savedWidth = prefs.getFloat("pen_width_world", 5.0f).coerceIn(1.5f, 40f)
+        val savedWet = prefs.getFloat("pen_wetness", 0.70f).coerceIn(0f, 1f)
+        val savedEraser = prefs.getFloat("eraser_width_world", 40f).coerceIn(12f, 120f)
         val savedOpacity = prefs.getFloat("sheet_opacity", 1.0f).coerceIn(0f, 1f)
+        val defaultPages = prefs.getInt("default_pages", InkCanvasView.DEFAULT_PAGES).coerceIn(1, 20)
 
         inkView = InkCanvasView(this).apply {
             penColor = penColors[selectedPenIndex]
-            penWidthPx = savedWidth
+            penWidthWorld = savedWidth
             wetness = savedWet
-            eraserWidthPx = savedEraser
+            eraserWidthWorld = savedEraser
             sheetOpacity = savedOpacity
+            topViewportInsetPx = if (r.top <= dp(20f)) dp(72f).toFloat() else dp(44f).toFloat()
+            configureInitialPages(defaultPages)
+            onPageChanged = { current, total ->
+                updatePageBadge(current, total)
+            }
             onUndoStateChanged = { canUndo ->
-                if (::btnUndo.isInitialized) {
-                    btnUndo.alpha = if (canUndo) 1.0f else 0.38f
-                }
+                if (::btnUndo.isInitialized) btnUndo.alpha = if (canUndo) 1.0f else 0.36f
             }
             onFeedback = { msg -> showToast(msg) }
         }
@@ -479,10 +589,11 @@ class FloatingInkService : Service() {
             )
         )
 
-        // Thin outer edge strips + 4 compact corner resize handles (8B + 8C)
+        // Toggle-only Resize Chrome (default GONE -> zero accidental resizes!)
         buildResizeChrome()
+        setResizeChromeVisible(false)
 
-        // Main horizontal pill toolbar container
+        // Main draggable horizontal pill toolbar
         barContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -500,12 +611,11 @@ class FloatingInkService : Service() {
         val mainPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(Color.parseColor("#F2FFFFFF"), 18f, Color.parseColor("#CBD5E1"), 1f)
+            background = roundedBg(Color.parseColor("#F4FFFFFF"), 18f, Color.parseColor("#CBD5E1"), 1f)
             elevation = dp(6f).toFloat()
             setPadding(dp(5f), dp(3f), dp(5f), dp(3f))
         }
 
-        // Toolbar drag handle
         val dragHandle = TextView(this).apply {
             text = "⋮"
             setTextColor(Color.parseColor("#64748B"))
@@ -544,9 +654,7 @@ class FloatingInkService : Service() {
                     refreshToolbarState()
                 }
                 setOnLongClickListener {
-                    try {
-                        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                    } catch (_: Throwable) {}
+                    try { performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) } catch (_: Throwable) {}
                     openColorPicker(i)
                     true
                 }
@@ -579,17 +687,15 @@ class FloatingInkService : Service() {
 
         // Undo (↩)
         btnUndo = makeSmallBtn("↩", padHDp = 5f, textSp = 12f).apply {
-            alpha = 0.38f
+            alpha = 0.36f
             layoutParams = LinearLayout.LayoutParams(dp(25f), dp(25f)).apply {
                 marginEnd = dp(3f)
             }
-            setOnClickListener {
-                inkView.undo()
-            }
+            setOnClickListener { inkView.undo() }
         }
         mainPill.addView(btnUndo)
 
-        // Pan / Move (✋)
+        // Pan / Continuous Scroll (✋)
         btnPan = makeSmallBtn("✋", padHDp = 3f).apply {
             layoutParams = LinearLayout.LayoutParams(dp(25f), dp(25f)).apply {
                 marginEnd = dp(3f)
@@ -601,6 +707,18 @@ class FloatingInkService : Service() {
             }
         }
         mainPill.addView(btnPan)
+
+        // Toggle Window Resizer (⤢)
+        btnResize = makeSmallBtn("⤢", padHDp = 4f, textSp = 12.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(25f), dp(25f)).apply {
+                marginEnd = dp(3f)
+            }
+            setOnClickListener {
+                hideAllSubBars()
+                setResizeMode(!isResizeMode)
+            }
+        }
+        mainPill.addView(btnResize)
 
         // Floating Google Search Tab (G)
         btnGoogle = makeSmallBtn("G", Color.parseColor("#E0F2FE"), Color.parseColor("#0B4FD6"), padHDp = 6f).apply {
@@ -614,19 +732,7 @@ class FloatingInkService : Service() {
         }
         mainPill.addView(btnGoogle)
 
-        // Touch Lock (6C)
-        btnLock = makeSmallBtn("🔓", padHDp = 3f).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(25f), dp(25f)).apply {
-                marginEnd = dp(3f)
-            }
-            setOnClickListener {
-                hideAllSubBars()
-                setTouchLock(true)
-            }
-        }
-        mainPill.addView(btnLock)
-
-        // More menu (⋯): Opacity slider, Fit, 1x, Hide UI, Crop PNG, Capture
+        // More Menu (⋯)
         btnMore = makeSmallBtn("⋯", padHDp = 5f, textSp = 12f).apply {
             layoutParams = LinearLayout.LayoutParams(dp(25f), dp(25f)).apply {
                 marginEnd = dp(3f)
@@ -651,7 +757,7 @@ class FloatingInkService : Service() {
         }
         mainPill.addView(btnMin)
 
-        // 1-Click Close (13A: clears drawing & frees memory)
+        // 1-Click Close
         val btnClose = makeSmallBtn("✕", Color.parseColor("#FEE2E2"), Color.parseColor("#DC2626"), padHDp = 5f).apply {
             layoutParams = LinearLayout.LayoutParams(dp(23f), dp(25f))
             setOnClickListener { stopSelf() }
@@ -661,7 +767,6 @@ class FloatingInkService : Service() {
         pillScroll.addView(mainPill)
         barContainer.addView(pillScroll)
 
-        // Sub-bars
         buildPenSubBar()
         buildColorPickerSubBar()
         buildEraserSubBar()
@@ -679,34 +784,11 @@ class FloatingInkService : Service() {
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.CENTER_HORIZONTAL
         ).apply {
-            topMargin = dp(34f)
+            topMargin = if (expandedParams.y <= dp(20f)) dp(34f) else dp(8f)
             leftMargin = dp(6f)
             rightMargin = dp(6f)
         }
         expandedRoot.addView(barContainer, barLayoutParams)
-
-        // Faint corner dot to bring toolbar back when Hide UI (10A) is active
-        showUiDot = TextView(this).apply {
-            text = "●"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
-            gravity = Gravity.CENTER
-            alpha = 0.34f
-            visibility = View.GONE
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#CC0F172A"))
-                setStroke(max(1, dp(1f)), Color.WHITE)
-            }
-            setOnClickListener { setUiHidden(false) }
-        }
-        expandedRoot.addView(
-            showUiDot,
-            FrameLayout.LayoutParams(dp(24f), dp(24f), Gravity.TOP or Gravity.END).apply {
-                topMargin = dp(38f)
-                rightMargin = dp(8f)
-            }
-        )
 
         refreshToolbarState()
     }
@@ -736,11 +818,101 @@ class FloatingInkService : Service() {
         }
     }
 
-    // Edge flags: bit 1=LEFT, 2=RIGHT, 4=TOP, 8=BOTTOM
+    // Standard floating-app style resize frame — shown ONLY when ⤢ toggle is ON
+    @SuppressLint("ClickableViewAccessibility")
     private fun buildResizeChrome() {
-        val edgeThick = dp(8f)
-        val cornerMargin = dp(24f)
-        val cornerTouch = dp(22f)
+        val frameBorder = View(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#140B4FD6"))
+                setStroke(dp(2.5f), Color.parseColor("#38BDF8"))
+                cornerRadius = dp(6f).toFloat()
+            }
+            isClickable = false
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        expandedRoot.addView(frameBorder)
+        resizeViews.add(frameBorder)
+
+        // Top drag & preset bar inside resize mode
+        val resizeBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(Color.parseColor("#EE0F172A"), 14f, Color.parseColor("#38BDF8"), 1.2f)
+            elevation = dp(8f).toFloat()
+            setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = dp(38f)
+            }
+        }
+
+        val moveLabel = TextView(this).apply {
+            text = "✥ Move"
+            setTextColor(Color.parseColor("#38BDF8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(2f), dp(2f), dp(8f), dp(2f))
+        }
+        var mDownX = 0f
+        var mDownY = 0f
+        var mStartX = 0
+        var mStartY = 0
+        moveLabel.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    mDownX = ev.rawX; mDownY = ev.rawY
+                    mStartX = expandedParams.x; mStartY = expandedParams.y
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    expandedParams.x = mStartX + (ev.rawX - mDownX).roundToInt()
+                    expandedParams.y = mStartY + (ev.rawY - mDownY).roundToInt()
+                    clampExpandedWindowParams()
+                    if (isAddedExpanded) {
+                        try {
+                            wm.updateViewLayout(expandedRoot, expandedParams)
+                        } catch (_: Throwable) {}
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        val btnFull = makeSmallBtn("Full", Color.parseColor("#1E293B"), Color.WHITE, padHDp = 7f, textSp = 10.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(25f)).apply { marginEnd = dp(4f) }
+            setOnClickListener { applyWindowPreset("full", save = true) }
+        }
+        val btnHalf = makeSmallBtn("Half", Color.parseColor("#1E293B"), Color.WHITE, padHDp = 7f, textSp = 10.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(25f)).apply { marginEnd = dp(4f) }
+            setOnClickListener { applyWindowPreset("half", save = true) }
+        }
+        val btnSmall = makeSmallBtn("Small", Color.parseColor("#1E293B"), Color.WHITE, padHDp = 7f, textSp = 10.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(25f)).apply { marginEnd = dp(5f) }
+            setOnClickListener { applyWindowPreset("compact", save = true) }
+        }
+        val btnDone = makeSmallBtn("Done", Color.parseColor("#0B4FD6"), Color.WHITE, padHDp = 9f, textSp = 10.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(25f))
+            setOnClickListener { setResizeMode(false) }
+        }
+
+        resizeBar.addView(moveLabel)
+        resizeBar.addView(btnFull)
+        resizeBar.addView(btnHalf)
+        resizeBar.addView(btnSmall)
+        resizeBar.addView(btnDone)
+        expandedRoot.addView(resizeBar)
+        resizeViews.add(resizeBar)
+
+        val edgeThick = dp(12f)
+        val cornerMargin = dp(30f)
+        val cornerTouch = dp(30f)
 
         fun addEdge(gravity: Int, w: Int, h: Int, edgeMask: Int, lm: Int = 0, tm: Int = 0, rm: Int = 0, bm: Int = 0) {
             val v = View(this).apply {
@@ -764,13 +936,12 @@ class FloatingInkService : Service() {
                 layoutParams = FrameLayout.LayoutParams(cornerTouch, cornerTouch, gravity)
             }
             val dot = View(this).apply {
-                alpha = 0.65f
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#990F172A"))
-                    setStroke(max(1, dp(1f)), Color.parseColor("#CC38BDF8"))
+                    setColor(Color.WHITE)
+                    setStroke(dp(2.2f), Color.parseColor("#0B4FD6"))
                 }
-                layoutParams = FrameLayout.LayoutParams(dp(9f), dp(9f), dotGravity).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(14f), dp(14f), dotGravity).apply {
                     setMargins(dp(3f), dp(3f), dp(3f), dp(3f))
                 }
             }
@@ -801,7 +972,7 @@ class FloatingInkService : Service() {
         val stepPx = dp(6f)
 
         handle.setOnTouchListener { _, ev ->
-            if (!isAddedExpanded || isTouchLocked || isUiHidden) return@setOnTouchListener false
+            if (!isAddedExpanded || !isResizeMode || isTouchLocked || isUiHidden) return@setOnTouchListener false
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = ev.rawX
@@ -818,7 +989,7 @@ class FloatingInkService : Service() {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val minW = min(screenW, dp(220f))
-                    val minH = min(screenH, dp(200f))
+                    val minH = min(screenH, dp(220f))
                     val dx = (ev.rawX - downRawX).roundToInt()
                     val dy = (ev.rawY - downRawY).roundToInt()
 
@@ -853,14 +1024,44 @@ class FloatingInkService : Service() {
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    try {
-                        applyBarTopMargin()
-                        clampBarPosition()
-                    } catch (_: Throwable) {}
+                    applyBarTopMargin()
+                    clampBarPosition()
                     true
                 }
                 else -> false
             }
+        }
+    }
+
+    private fun setResizeMode(enabled: Boolean) {
+        if (isTouchLocked) return
+        isResizeMode = enabled
+        if (enabled && inkView.activeTool == InkCanvasView.Tool.CROP) {
+            inkView.activeTool = InkCanvasView.Tool.PEN
+        }
+        setResizeChromeVisible(enabled && !isUiHidden && !isTouchLocked)
+        barContainer.visibility = if (enabled || isUiHidden) View.GONE else View.VISIBLE
+        if (!enabled) {
+            applyBarTopMargin()
+            clampBarPosition()
+        }
+        refreshToolbarState()
+    }
+
+    private fun applyWindowPreset(preset: String, save: Boolean) {
+        val r = computePresetBounds(preset)
+        expandedParams.x = r.left
+        expandedParams.y = r.top
+        expandedParams.width = r.width()
+        expandedParams.height = r.height()
+        clampExpandedWindowParams()
+        if (isAddedExpanded) {
+            try { wm.updateViewLayout(expandedRoot, expandedParams) } catch (_: Throwable) {}
+        }
+        applyBarTopMargin()
+        clampBarPosition()
+        if (save) {
+            try { prefs.edit().putString("window_preset", preset).apply() } catch (_: Throwable) {}
         }
     }
 
@@ -870,16 +1071,18 @@ class FloatingInkService : Service() {
     }
 
     private fun applyBarTopMargin() {
-        val wantTop = if (expandedParams.y <= dp(20f)) dp(34f) else dp(8f)
+        val topIsEdge = expandedParams.y <= dp(20f)
+        val wantTop = if (topIsEdge) dp(34f) else dp(8f)
         if (barLayoutParams.topMargin != wantTop) {
             barLayoutParams.topMargin = wantTop
             barContainer.layoutParams = barLayoutParams
         }
+        inkView.topViewportInsetPx = if (topIsEdge) dp(72f).toFloat() else dp(44f).toFloat()
     }
 
     private fun clampExpandedWindowParams() {
         val minW = min(screenW, dp(220f))
-        val minH = min(screenH, dp(200f))
+        val minH = min(screenH, dp(220f))
         expandedParams.width = expandedParams.width.coerceIn(minW, screenW)
         expandedParams.height = expandedParams.height.coerceIn(minH, screenH)
         expandedParams.x = expandedParams.x.coerceIn(0, (screenW - expandedParams.width).coerceAtLeast(0))
@@ -888,7 +1091,7 @@ class FloatingInkService : Service() {
 
     private fun clampBarPosition() {
         val winW = expandedParams.width.toFloat().coerceAtLeast(220f)
-        val winH = expandedParams.height.toFloat().coerceAtLeast(200f)
+        val winH = expandedParams.height.toFloat().coerceAtLeast(220f)
         val maxShiftX = (winW * 0.35f).coerceAtLeast(40f)
         val minY = -dp(24f).toFloat()
         val maxY = (winH - dp(84f)).coerceAtLeast(40f)
@@ -897,7 +1100,7 @@ class FloatingInkService : Service() {
     }
 
     // =========================================================================
-    // 2. SUB-BARS (PEN, COLOR PICKER, ERASER, MORE, CROP)
+    // 2. SUB-BARS (PEN, COLOR PICKER, ERASER, MORE, CROP PNG)
     // =========================================================================
 
     private fun buildPenSubBar() {
@@ -907,27 +1110,28 @@ class FloatingInkService : Service() {
             background = roundedBg(Color.parseColor("#F7FFFFFF"), 14f, Color.parseColor("#CBD5E1"), 1f)
             elevation = dp(6f).toFloat()
             setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
-            layoutParams = LinearLayout.LayoutParams(dp(232f), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(236f), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(4f)
             }
         }
 
         lblWidth = TextView(this).apply {
-            text = "Motai: ${inkView.penWidthPx.toInt()} px"
+            text = String.format(Locale.US, "Motai: %.1f (zoom ratio fixed)", inkView.penWidthWorld)
             setTextColor(Color.parseColor("#0F172A"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
         }
         seekWidth = SeekBar(this).apply {
-            max = 38
-            progress = (inkView.penWidthPx.toInt() - 2).coerceIn(0, 38)
+            max = 77 // 1.5 .. 40.0 step 0.5
+            progress = widthToProgress(inkView.penWidthWorld)
+            tintSeekBar(this, Color.parseColor("#0B4FD6"))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(28f))
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     if (!fromUser) return
-                    val v = (p + 2).toFloat()
-                    inkView.penWidthPx = v
-                    lblWidth.text = "Motai: ${v.toInt()} px"
+                    val v = progressToWidth(p)
+                    inkView.penWidthWorld = v
+                    lblWidth.text = String.format(Locale.US, "Motai: %.1f (zoom ratio fixed)", v)
                     savePrefs()
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
@@ -936,14 +1140,15 @@ class FloatingInkService : Service() {
         }
 
         lblWet = TextView(this).apply {
-            text = "Wetness: ${(inkView.wetness * 100).toInt()}%"
+            text = "Wetness: ${(inkView.wetness * 100f).roundToInt()}%"
             setTextColor(Color.parseColor("#0F172A"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
         }
         seekWet = SeekBar(this).apply {
             max = 100
-            progress = (inkView.wetness * 100).toInt().coerceIn(0, 100)
+            progress = (inkView.wetness * 100f).roundToInt().coerceIn(0, 100)
+            tintSeekBar(this, Color.parseColor("#0284C7"))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(28f))
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -970,7 +1175,7 @@ class FloatingInkService : Service() {
             background = roundedBg(Color.parseColor("#F7FFFFFF"), 14f, Color.parseColor("#CBD5E1"), 1f)
             elevation = dp(6f).toFloat()
             setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
-            layoutParams = LinearLayout.LayoutParams(dp(228f), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(248f), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(4f)
             }
         }
@@ -983,50 +1188,51 @@ class FloatingInkService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(6f) }
         }
-        btnStrokeEraser = makeSmallBtn("Stroke", padHDp = 9f).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(27f), 1f).apply { marginEnd = dp(5f) }
+        btnStrokeEraser = makeSmallBtn("Stroke", padHDp = 8f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(27f), 1f).apply { marginEnd = dp(4f) }
             setOnClickListener {
                 lastEraserMode = InkCanvasView.Tool.ERASER_STROKE
                 inkView.activeTool = lastEraserMode
                 refreshToolbarState()
             }
         }
-        btnAreaEraser = makeSmallBtn("Area", padHDp = 9f).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(27f), 1f).apply { marginEnd = dp(5f) }
+        btnAreaEraser = makeSmallBtn("Area", padHDp = 8f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(27f), 1f).apply { marginEnd = dp(4f) }
             setOnClickListener {
                 lastEraserMode = InkCanvasView.Tool.ERASER_AREA
                 inkView.activeTool = lastEraserMode
                 refreshToolbarState()
             }
         }
-        val btnClear = makeSmallBtn("Clear", Color.parseColor("#FEE2E2"), Color.parseColor("#DC2626"), padHDp = 9f).apply {
+        val btnClearPage = makeSmallBtn("Clear Pg", Color.parseColor("#FEE2E2"), Color.parseColor("#DC2626"), padHDp = 7f, textSp = 10.5f).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(27f))
             setOnClickListener {
-                inkView.clearAll()
+                inkView.clearCurrentPage()
                 eraserSubBar.visibility = View.GONE
-                showToast("Saaf kiya — galti se ho to ↩ dabayein")
+                showToast("Current page saaf — ↩ se wapas aayega")
             }
         }
         btnRow.addView(btnStrokeEraser)
         btnRow.addView(btnAreaEraser)
-        btnRow.addView(btnClear)
+        btnRow.addView(btnClearPage)
 
         lblAreaSize = TextView(this).apply {
-            text = "Eraser Size: ${inkView.eraserWidthPx.toInt()} px"
+            text = "Eraser Size: ${inkView.eraserWidthWorld.roundToInt()}"
             setTextColor(Color.parseColor("#0F172A"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
         }
         seekAreaSize = SeekBar(this).apply {
-            max = 84
-            progress = (inkView.eraserWidthPx.toInt() - 12).coerceIn(0, 84)
+            max = 108 // 12 .. 120
+            progress = (inkView.eraserWidthWorld.roundToInt() - 12).coerceIn(0, 108)
+            tintSeekBar(this, Color.parseColor("#0F172A"))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(28f))
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     if (!fromUser) return
                     val v = (p + 12).toFloat()
-                    inkView.eraserWidthPx = v
-                    lblAreaSize.text = "Eraser Size: ${v.toInt()} px"
+                    inkView.eraserWidthWorld = v
+                    lblAreaSize.text = "Eraser Size: ${v.roundToInt()}"
                     savePrefs()
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
@@ -1138,8 +1344,7 @@ class FloatingInkService : Service() {
                 cornerRadius = dp(6f).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(28f)).apply {
-                topMargin = dp(2f)
-                bottomMargin = dp(2f)
+                topMargin = dp(2f); bottomMargin = dp(2f)
             }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -1201,26 +1406,25 @@ class FloatingInkService : Service() {
             background = roundedBg(Color.parseColor("#F7FFFFFF"), 14f, Color.parseColor("#CBD5E1"), 1f)
             elevation = dp(7f).toFloat()
             setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
-            layoutParams = LinearLayout.LayoutParams(dp(266f), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(274f), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(4f)
             }
         }
 
+        // Row 1: Opacity slider + 0% / 100%
         val opHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         lblOpacity = TextView(this).apply {
-            text = "Sheet Opacity: ${(inkView.sheetOpacity * 100).roundToInt()}%"
+            text = "Sheet Opacity: ${(inkView.sheetOpacity * 100f).roundToInt()}%"
             setTextColor(Color.parseColor("#0F172A"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val btnOp0 = makeSmallBtn("0%", padHDp = 6f, textSp = 10f).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(22f)).apply {
-                marginEnd = dp(4f)
-            }
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(22f)).apply { marginEnd = dp(4f) }
             setOnClickListener { setSheetOpacity(0f) }
         }
         val btnOp100 = makeSmallBtn("100%", padHDp = 6f, textSp = 10f).apply {
@@ -1233,7 +1437,8 @@ class FloatingInkService : Service() {
 
         seekOpacity = SeekBar(this).apply {
             max = 100
-            progress = (inkView.sheetOpacity * 100).roundToInt().coerceIn(0, 100)
+            progress = (inkView.sheetOpacity * 100f).roundToInt().coerceIn(0, 100)
+            tintSeekBar(this, Color.parseColor("#0B4FD6"))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(28f)).apply {
                 bottomMargin = dp(6f)
             }
@@ -1249,7 +1454,8 @@ class FloatingInkService : Service() {
             })
         }
 
-        val row1 = LinearLayout(this).apply {
+        // Row 2: A4 Page Controls (+ Page, Del Pg, Clear All)
+        val pageRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
@@ -1257,76 +1463,122 @@ class FloatingInkService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(5f) }
         }
-        val btnFit = makeSmallBtn("Fit", Color.parseColor("#DBEAFE"), Color.parseColor("#1D4ED8"), padHDp = 8f).apply {
+        lblPageBadge = TextView(this).apply {
+            text = "A4 ${inkView.getCurrentPageIndex() + 1}/${inkView.getPageCount()}"
+            setTextColor(Color.parseColor("#0B4FD6"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f)
+        }
+        val btnAddPage = makeSmallBtn("+ Page", Color.parseColor("#DBEAFE"), Color.parseColor("#1D4ED8"), padHDp = 7f, textSp = 10.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(26f)).apply { marginEnd = dp(4f) }
+            setOnClickListener {
+                if (inkView.addPageAfterCurrent()) {
+                    showToast("Naya A4 page joda (${inkView.getCurrentPageIndex() + 1}/${inkView.getPageCount()})")
+                }
+            }
+        }
+        val btnDelPage = makeSmallBtn("Del Pg", Color.parseColor("#FEE2E2"), Color.parseColor("#DC2626"), padHDp = 7f, textSp = 10.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(26f)).apply { marginEnd = dp(4f) }
+            setOnClickListener {
+                if (inkView.deleteCurrentPage()) {
+                    showToast("Page hataya — ↩ se wapas aayega")
+                }
+            }
+        }
+        val btnClearAll = makeSmallBtn("Clr All", Color.parseColor("#FEE2E2"), Color.parseColor("#991B1B"), padHDp = 6f, textSp = 10f).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(26f))
+            setOnClickListener {
+                inkView.clearAll()
+                moreSubBar.visibility = View.GONE
+                showToast("Saare pages saaf — ↩ se wapas aayenge")
+            }
+        }
+        pageRow.addView(lblPageBadge)
+        pageRow.addView(btnAddPage)
+        pageRow.addView(btnDelPage)
+        pageRow.addView(btnClearAll)
+
+        // Row 3: View + Bubble Controls (Fit, 1x, Hide UI, Lock)
+        val viewRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(5f) }
+        }
+        val btnFit = makeSmallBtn("Fit", Color.parseColor("#DBEAFE"), Color.parseColor("#1D4ED8"), padHDp = 7f).apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(27f), 1f).apply { marginEnd = dp(4f) }
             setOnClickListener {
                 moreSubBar.visibility = View.GONE
-                val topPad = (barLayoutParams.topMargin + dp(40f)).toFloat()
-                inkView.fitToContent(topPad)
+                inkView.fitToContent()
             }
         }
-        val btnReset = makeSmallBtn("1x", padHDp = 8f).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(27f), 1f).apply { marginEnd = dp(4f) }
+        val btnReset = makeSmallBtn("1x", padHDp = 7f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(27f), 0.9f).apply { marginEnd = dp(4f) }
             setOnClickListener {
                 moreSubBar.visibility = View.GONE
                 inkView.resetView()
             }
         }
-        val btnHideUi = makeSmallBtn("Hide UI", padHDp = 8f).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(27f), 1.3f)
+        val btnHideUi = makeSmallBtn("Hide UI", padHDp = 7f, textSp = 10.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(27f), 1.3f).apply { marginEnd = dp(4f) }
             setOnClickListener {
                 hideAllSubBars()
                 setUiHidden(true)
             }
         }
-        row1.addView(btnFit)
-        row1.addView(btnReset)
-        row1.addView(btnHideUi)
+        val btnLock = makeSmallBtn("🔒 Lock", Color.parseColor("#0F172A"), Color.WHITE, padHDp = 7f, textSp = 10.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(27f), 1.3f)
+            setOnClickListener {
+                hideAllSubBars()
+                setTouchLock(true)
+            }
+        }
+        viewRow.addView(btnFit)
+        viewRow.addView(btnReset)
+        viewRow.addView(btnHideUi)
+        viewRow.addView(btnLock)
 
-        val row2 = LinearLayout(this).apply {
+        // Row 4: Full-screen Crop PNG (no Auto!) + Control Room
+        val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val btnCropPng = makeSmallBtn("✂ Crop PNG", padHDp = 8f).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(27f), 1.2f).apply { marginEnd = dp(4f) }
+        val btnCropPng = makeSmallBtn("✂ Crop PNG (Full Screen)", Color.parseColor("#0B4FD6"), Color.WHITE, padHDp = 8f, textSp = 10.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(28f), 1.8f).apply { marginEnd = dp(4f) }
             setOnClickListener {
                 hideAllSubBars()
-                cropSaveTransparent = !inkView.hasCapturedBitmap() && inkView.sheetOpacity < 0.05f
-                updateCropBgBtn()
+                if (isResizeMode) setResizeMode(false)
+                inkView.hideCropChrome = false
                 inkView.activeTool = InkCanvasView.Tool.CROP
                 cropSubBar.visibility = View.VISIBLE
                 refreshToolbarState()
             }
         }
-        val btnCapture = makeSmallBtn("📷 Capture", Color.parseColor("#0F172A"), Color.WHITE, padHDp = 8f).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(27f), 1.2f)
+        val btnRoom = makeSmallBtn("⚙ Room", Color.parseColor("#1E293B"), Color.WHITE, padHDp = 8f, textSp = 10.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(28f), 1f)
             setOnClickListener {
                 hideAllSubBars()
-                beginScreenCaptureFlow()
+                try {
+                    startActivity(Intent(this@FloatingInkService, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    })
+                } catch (_: Throwable) {}
             }
         }
-        btnClearCaptured = makeSmallBtn("Clear Img", Color.parseColor("#FEE2E2"), Color.parseColor("#DC2626"), padHDp = 6f).apply {
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(27f)).apply {
-                marginStart = dp(4f)
-            }
-            setOnClickListener {
-                inkView.clearCapturedBitmap()
-                setSheetOpacity(opacityBeforeCapture)
-                syncMoreSubBarUi()
-                showToast("Screenshot hataya gaya")
-            }
-        }
-        row2.addView(btnCropPng)
-        row2.addView(btnCapture)
-        row2.addView(btnClearCaptured)
+        actionRow.addView(btnCropPng)
+        actionRow.addView(btnRoom)
 
         moreSubBar.addView(opHeader)
         moreSubBar.addView(seekOpacity)
-        moreSubBar.addView(row1)
-        moreSubBar.addView(row2)
+        moreSubBar.addView(pageRow)
+        moreSubBar.addView(viewRow)
+        moreSubBar.addView(actionRow)
     }
 
+    // NO Auto button — captures EVERYTHING inside the crop box including background screen!
     private fun buildCropSubBar() {
         cropSubBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1334,43 +1586,32 @@ class FloatingInkService : Service() {
             visibility = View.GONE
             background = roundedBg(Color.parseColor("#F7FFFFFF"), 14f, Color.parseColor("#CBD5E1"), 1f)
             elevation = dp(7f).toFloat()
-            setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
+            setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(4f) }
         }
 
-        val btnAuto = makeSmallBtn("Auto", Color.parseColor("#E2E8F0"), Color.parseColor("#0F172A"), padHDp = 8f).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(27f)).apply {
-                marginEnd = dp(5f)
-            }
-            setOnClickListener { inkView.autoCropToInk() }
+        val hint = TextView(this).apply {
+            text = "Box set karein"
+            setTextColor(Color.parseColor("#334155"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(2f), 0, dp(8f), 0)
         }
-        btnCropBg = makeSmallBtn("Trans", padHDp = 8f).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(27f)).apply {
-                marginEnd = dp(5f)
-            }
-            setOnClickListener {
-                cropSaveTransparent = !cropSaveTransparent
-                updateCropBgBtn()
-            }
-        }
-        val btnSave = makeSmallBtn("Save PNG", Color.parseColor("#0B4FD6"), Color.WHITE, padHDp = 9f).apply {
+        val btnSave = makeSmallBtn("Save PNG", Color.parseColor("#0B4FD6"), Color.WHITE, padHDp = 10f).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(27f)).apply {
                 marginEnd = dp(5f)
             }
             setOnClickListener {
-                val bmp = inkView.exportCroppedBitmap(cropSaveTransparent, includeCaptured = true)
-                if (bmp != null) {
-                    saveBitmapToGallery(bmp)
-                    inkView.activeTool = InkCanvasView.Tool.PEN
-                    hideAllSubBars()
-                    refreshToolbarState()
-                }
+                val rect = inkView.getCropRectOnScreen()
+                pendingCropRect = rect
+                hideAllSubBars()
+                beginCaptureFlow(CapturePurpose.CROP_TO_GALLERY)
             }
         }
-        val btnCancel = makeSmallBtn("✕", Color.parseColor("#FEE2E2"), Color.parseColor("#DC2626"), padHDp = 7f).apply {
+        val btnCancel = makeSmallBtn("✕", Color.parseColor("#FEE2E2"), Color.parseColor("#DC2626"), padHDp = 8f).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(27f))
             setOnClickListener {
                 inkView.activeTool = InkCanvasView.Tool.PEN
@@ -1378,10 +1619,15 @@ class FloatingInkService : Service() {
                 refreshToolbarState()
             }
         }
-        cropSubBar.addView(btnAuto)
-        cropSubBar.addView(btnCropBg)
+        cropSubBar.addView(hint)
         cropSubBar.addView(btnSave)
         cropSubBar.addView(btnCancel)
+    }
+
+    private fun updatePageBadge(current: Int, total: Int) {
+        if (::lblPageBadge.isInitialized) {
+            lblPageBadge.text = "A4 $current/$total"
+        }
     }
 
     private fun setSheetOpacity(value: Float) {
@@ -1397,16 +1643,7 @@ class FloatingInkService : Service() {
         val pct = (inkView.sheetOpacity * 100f).roundToInt().coerceIn(0, 100)
         seekOpacity.progress = pct
         lblOpacity.text = "Sheet Opacity: $pct%"
-        btnClearCaptured.visibility = if (inkView.hasCapturedBitmap()) View.VISIBLE else View.GONE
-    }
-
-    private fun updateCropBgBtn() {
-        btnCropBg.text = if (cropSaveTransparent) "Trans" else "White"
-        btnCropBg.background = roundedBg(
-            if (cropSaveTransparent) Color.parseColor("#0F172A") else Color.WHITE,
-            8f, Color.parseColor("#64748B"), 1f
-        )
-        btnCropBg.setTextColor(if (cropSaveTransparent) Color.WHITE else Color.parseColor("#0F172A"))
+        updatePageBadge(inkView.getCurrentPageIndex() + 1, inkView.getPageCount())
     }
 
     private fun openColorPicker(slot: Int) {
@@ -1424,8 +1661,8 @@ class FloatingInkService : Service() {
         Color.colorToHSV(c, pickerHsv)
         lblPickerTitle.text = "Pen ${selectedPenIndex + 1}"
         seekH.progress = pickerHsv[0].toInt().coerceIn(0, 360)
-        seekS.progress = (pickerHsv[1] * 100f).toInt().coerceIn(0, 100)
-        seekV.progress = (pickerHsv[2] * 100f).toInt().coerceIn(0, 100)
+        seekS.progress = (pickerHsv[1] * 100f).roundToInt().coerceIn(0, 100)
+        seekV.progress = (pickerHsv[2] * 100f).roundToInt().coerceIn(0, 100)
         updatePickerPreview(c)
     }
 
@@ -1488,12 +1725,17 @@ class FloatingInkService : Service() {
         )
         btnPan.setTextColor(if (tool == InkCanvasView.Tool.PAN_ZOOM) Color.WHITE else Color.parseColor("#111827"))
 
+        btnResize.background = roundedBg(
+            if (isResizeMode) Color.parseColor("#0B4FD6") else Color.parseColor("#EEF2F7"), 8f
+        )
+        btnResize.setTextColor(if (isResizeMode) Color.WHITE else Color.parseColor("#111827"))
+
         btnGoogle.background = roundedBg(
             if (googleAdded) Color.parseColor("#0B4FD6") else Color.parseColor("#E0F2FE"), 8f
         )
         btnGoogle.setTextColor(if (googleAdded) Color.WHITE else Color.parseColor("#0B4FD6"))
 
-        btnUndo.alpha = if (inkView.canUndo()) 1.0f else 0.38f
+        btnUndo.alpha = if (inkView.canUndo()) 1.0f else 0.36f
 
         if (::miniDot.isInitialized) {
             miniDot.background = GradientDrawable().apply {
@@ -1502,15 +1744,16 @@ class FloatingInkService : Service() {
                 setStroke(max(1, dp(1.4f)), penColors[selectedPenIndex])
             }
         }
+        updateUiBubbleVisual()
     }
 
     // =========================================================================
-    // 3. MINIMIZE (0.5cm BUBBLE), TOUCH LOCK (6C) & HIDE UI (10A)
+    // 3. MINIMIZE (0.5cm DOT) & COMBINED HIDE-UI + TALA (LOCK) BUBBLE
     // =========================================================================
 
     private fun buildMiniBubble() {
-        val visualSize = mmPx(5f).coerceAtLeast(22)   // exact 0.5 cm × 0.5 cm
-        val touchSize = mmPx(9f).coerceAtLeast(42)    // ~0.9 cm invisible touch cushion
+        val visualSize = mmPx(5f).coerceAtLeast(22)
+        val touchSize = mmPx(9f).coerceAtLeast(42)
 
         miniParams = WindowManager.LayoutParams(
             touchSize,
@@ -1548,10 +1791,8 @@ class FloatingInkService : Service() {
             try {
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
-                        startX = miniParams.x
-                        startY = miniParams.y
-                        downRawX = ev.rawX
-                        downRawY = ev.rawY
+                        startX = miniParams.x; startY = miniParams.y
+                        downRawX = ev.rawX; downRawY = ev.rawY
                         moved = false
                         true
                     }
@@ -1577,33 +1818,33 @@ class FloatingInkService : Service() {
                     }
                     else -> false
                 }
-            } catch (_: Throwable) {
-                true
-            }
+            } catch (_: Throwable) { true }
         }
     }
 
-    private fun buildLockPill() {
-        lockParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildCombinedUiBubble() {
+        val sizePx = dp(34f)
+        uiBubbleParams = WindowManager.LayoutParams(
+            sizePx,
+            sizePx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (screenW - dp(56f)).coerceAtLeast(10)
-            y = dp(44f)
+            x = prefs.getInt("uibubble_x", dp(18f))
+            y = prefs.getInt("uibubble_y", dp(120f))
         }
+        clampUiBubblePosition()
 
-        lockPill = TextView(this).apply {
-            text = "🔒"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        uiBubble = TextView(this).apply {
             gravity = Gravity.CENTER
-            background = roundedBg(Color.parseColor("#E60F172A"), 16f, Color.parseColor("#38BDF8"), 1.2f)
+            includeFontPadding = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             elevation = dp(6f).toFloat()
-            setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
         }
+        updateUiBubbleVisual()
 
         val slop = ViewConfiguration.get(this).scaledTouchSlop
         var startX = 0
@@ -1611,38 +1852,105 @@ class FloatingInkService : Service() {
         var downRawX = 0f
         var downRawY = 0f
         var moved = false
+        var longPressed = false
 
-        lockPill.setOnTouchListener { _, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    startX = lockParams.x
-                    startY = lockParams.y
-                    downRawX = ev.rawX
-                    downRawY = ev.rawY
-                    moved = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (ev.rawX - downRawX).toInt()
-                    val dy = (ev.rawY - downRawY).toInt()
-                    if (abs(dx) > slop || abs(dy) > slop) moved = true
-                    if (moved) {
-                        lockParams.x = startX + dx
-                        lockParams.y = startY + dy
-                        clampLockPosition()
-                        if (isAddedLock) {
-                            try { wm.updateViewLayout(lockPill, lockParams) } catch (_: Throwable) {}
-                        }
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) setTouchLock(false)
-                    true
-                }
-                else -> false
+        val longPressRunnable = Runnable {
+            if (!moved && isUiBubbleAdded) {
+                longPressed = true
+                try { uiBubble.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) } catch (_: Throwable) {}
+                setTouchLock(!isTouchLocked)
             }
         }
+
+        uiBubble.setOnTouchListener { _, ev ->
+            try {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        startX = uiBubbleParams.x
+                        startY = uiBubbleParams.y
+                        downRawX = ev.rawX
+                        downRawY = ev.rawY
+                        moved = false
+                        longPressed = false
+                        mainHandler.postDelayed(longPressRunnable, 420L)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (ev.rawX - downRawX).toInt()
+                        val dy = (ev.rawY - downRawY).toInt()
+                        if (abs(dx) > slop || abs(dy) > slop) {
+                            moved = true
+                            mainHandler.removeCallbacks(longPressRunnable)
+                        }
+                        if (moved) {
+                            uiBubbleParams.x = startX + dx
+                            uiBubbleParams.y = startY + dy
+                            clampUiBubblePosition()
+                            if (isUiBubbleAdded) wm.updateViewLayout(uiBubble, uiBubbleParams)
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        mainHandler.removeCallbacks(longPressRunnable)
+                        if (moved) {
+                            prefs.edit()
+                                .putInt("uibubble_x", uiBubbleParams.x)
+                                .putInt("uibubble_y", uiBubbleParams.y)
+                                .apply()
+                        } else if (!longPressed) {
+                            if (isTouchLocked) {
+                                showToast("Tala kholne ke liye bubble ko hold karein")
+                            } else {
+                                setUiHidden(!isUiHidden)
+                            }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        mainHandler.removeCallbacks(longPressRunnable)
+                        true
+                    }
+                    else -> false
+                }
+            } catch (_: Throwable) { true }
+        }
+    }
+
+    private fun updateUiBubbleVisual() {
+        if (!::uiBubble.isInitialized) return
+        if (isTouchLocked) {
+            uiBubble.text = "🔒"
+            uiBubble.alpha = 0.92f
+            uiBubble.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#E60F172A"))
+                setStroke(dp(1.8f), Color.parseColor("#F59E0B"))
+            }
+        } else {
+            uiBubble.text = "●"
+            uiBubble.setTextColor(Color.WHITE)
+            uiBubble.alpha = 0.62f
+            uiBubble.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#CC0F172A"))
+                setStroke(dp(1.4f), Color.parseColor("#38BDF8"))
+            }
+        }
+    }
+
+    private fun syncUiBubbleVisibility() {
+        val wantBubble = isAddedExpanded && (isUiHidden || isTouchLocked) && !captureInProgress
+        if (wantBubble && !isUiBubbleAdded) {
+            try {
+                clampUiBubblePosition()
+                wm.addView(uiBubble, uiBubbleParams)
+                isUiBubbleAdded = true
+            } catch (_: Throwable) {}
+        } else if (!wantBubble && isUiBubbleAdded) {
+            try { wm.removeView(uiBubble) } catch (_: Throwable) {}
+            isUiBubbleAdded = false
+        }
+        updateUiBubbleVisual()
     }
 
     private fun clampMiniPosition() {
@@ -1652,20 +1960,26 @@ class FloatingInkService : Service() {
         miniParams.y = miniParams.y.coerceIn(0, maxY)
     }
 
-    private fun clampLockPosition() {
-        lockParams.x = lockParams.x.coerceIn(0, (screenW - dp(48f)).coerceAtLeast(0))
-        lockParams.y = lockParams.y.coerceIn(0, (screenH - dp(48f)).coerceAtLeast(0))
+    private fun clampUiBubblePosition() {
+        val maxX = (screenW - uiBubbleParams.width).coerceAtLeast(0)
+        val maxY = (screenH - uiBubbleParams.height).coerceAtLeast(0)
+        uiBubbleParams.x = uiBubbleParams.x.coerceIn(0, maxX)
+        uiBubbleParams.y = uiBubbleParams.y.coerceIn(0, maxY)
     }
 
     private fun setUiHidden(hide: Boolean) {
         isUiHidden = hide
         inkView.hideVisualGuides = hide
-        barContainer.visibility = if (hide) View.GONE else View.VISIBLE
-        setResizeChromeVisible(!hide && !isTouchLocked)
-        showUiDot.visibility = if (hide && !isTouchLocked) View.VISIBLE else View.GONE
+        barContainer.visibility = if (hide || isResizeMode || isTouchLocked) View.GONE else View.VISIBLE
+        setResizeChromeVisible(isResizeMode && !hide && !isTouchLocked)
         if (hide) {
             hideAllSubBars()
+            if (!hideHintShown) {
+                hideHintShown = true
+                showToast("Tap = UI wapas · Hold = Tala (Lock) · Drag = kone me rakhein")
+            }
         }
+        syncUiBubbleVisibility()
     }
 
     private fun setTouchLock(locked: Boolean) {
@@ -1674,38 +1988,27 @@ class FloatingInkService : Service() {
         try {
             if (locked) {
                 hideAllSubBars()
+                isResizeMode = false
                 if (inkView.activeTool == InkCanvasView.Tool.CROP) {
                     inkView.activeTool = InkCanvasView.Tool.PEN
                 }
                 expandedParams.flags = expandedParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                 wm.updateViewLayout(expandedRoot, expandedParams)
                 barContainer.visibility = View.GONE
-                showUiDot.visibility = View.GONE
                 setResizeChromeVisible(false)
                 inkView.hideVisualGuides = true
-                if (!isAddedLock) {
-                    clampLockPosition()
-                    wm.addView(lockPill, lockParams)
-                    isAddedLock = true
-                }
-                showToast("Locked — ab neeche ki app chala sakte hain")
+                showToast("Tala ON — neeche ki app chalayein (Hold 🔒 to unlock)")
             } else {
                 expandedParams.flags = expandedParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                 wm.updateViewLayout(expandedRoot, expandedParams)
-                if (isAddedLock) {
-                    try { wm.removeView(lockPill) } catch (_: Throwable) {}
-                    isAddedLock = false
-                }
                 isUiHidden = false
                 inkView.hideVisualGuides = false
                 barContainer.visibility = View.VISIBLE
-                showUiDot.visibility = View.GONE
-                setResizeChromeVisible(true)
+                setResizeChromeVisible(false)
                 refreshToolbarState()
             }
-        } catch (_: Throwable) {
-            // Safe recovery
-        }
+            syncUiBubbleVisibility()
+        } catch (_: Throwable) {}
     }
 
     private fun showExpanded() {
@@ -1726,6 +2029,7 @@ class FloatingInkService : Service() {
         }
         googleRoot?.visibility = View.VISIBLE
         isExpanded = true
+        syncUiBubbleVisibility()
         refreshToolbarState()
     }
 
@@ -1734,6 +2038,7 @@ class FloatingInkService : Service() {
         hideAllSubBars()
         if (isTouchLocked) setTouchLock(false)
         if (isUiHidden) setUiHidden(false)
+        if (isResizeMode) setResizeMode(false)
         if (inkView.activeTool == InkCanvasView.Tool.CROP) {
             inkView.activeTool = InkCanvasView.Tool.PEN
         }
@@ -1744,6 +2049,7 @@ class FloatingInkService : Service() {
             try { wm.removeView(expandedRoot) } catch (_: Throwable) {}
             isAddedExpanded = false
         }
+        syncUiBubbleVisibility()
         if (!isAddedMini) {
             try {
                 clampMiniPosition()
@@ -1759,7 +2065,7 @@ class FloatingInkService : Service() {
     }
 
     // =========================================================================
-    // 4. LAZY FLOATING GOOGLE SEARCH TAB (12A/12B/12C/12E/15C)
+    // 4. FLOATING GOOGLE TAB (TEXT + CLIPBOARD IMAGE + DIRECT SCREEN SEARCH)
     // =========================================================================
 
     private fun toggleGoogleTab() {
@@ -1775,8 +2081,8 @@ class FloatingInkService : Service() {
     private fun openGoogleTab() {
         if (serviceDestroyed || googleAdded) return
 
-        val gw = (screenW * 0.90f).toInt().coerceIn(min(screenW, dp(240f)), min(screenW, dp(420f)))
-        val gh = (screenH * 0.44f).toInt().coerceIn(min(screenH, dp(220f)), (screenH * 0.85f).toInt())
+        val gw = (screenW * 0.92f).toInt().coerceIn(min(screenW, dp(250f)), min(screenW, dp(440f)))
+        val gh = (screenH * 0.50f).toInt().coerceIn(min(screenH, dp(250f)), (screenH * 0.85f).toInt())
 
         val gp = WindowManager.LayoutParams(
             gw,
@@ -1801,12 +2107,12 @@ class FloatingInkService : Service() {
             clipToOutline = true
         }
 
-        // Draggable Google header + search bar
+        // Row 1: Header + search bar
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#0F172A"))
-            setPadding(dp(5f), dp(4f), dp(5f), dp(4f))
+            setPadding(dp(5f), dp(4f), dp(5f), dp(3f))
         }
 
         val dragBadge = TextView(this).apply {
@@ -1857,12 +2163,6 @@ class FloatingInkService : Service() {
         }
         googleSearchInput = searchInput
 
-        val btnPaste = makeSmallBtn("Paste", Color.parseColor("#0B4FD6"), Color.WHITE, padHDp = 6f, textSp = 10.5f).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(26f)).apply {
-                marginEnd = dp(4f)
-            }
-            setOnClickListener { pasteAndSearchGoogle() }
-        }
         val btnReload = makeSmallBtn("⟳", Color.parseColor("#1E293B"), Color.WHITE, padHDp = 5f, textSp = 12f).apply {
             layoutParams = LinearLayout.LayoutParams(dp(25f), dp(26f)).apply { marginEnd = dp(4f) }
             setOnClickListener { googleWebView?.reload() }
@@ -1878,10 +2178,77 @@ class FloatingInkService : Service() {
         header.addView(dragBadge)
         header.addView(btnBack)
         header.addView(searchInput)
-        header.addView(btnPaste)
         header.addView(btnReload)
         header.addView(btnCloseG)
         attachGoogleDrag(dragBadge, gp, root)
+
+        // Row 2: Action chips (Paste Text, Clipboard Image, Direct Screen Search, Upload page, Share backup)
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#162033"))
+            setPadding(dp(5f), dp(3f), dp(5f), dp(4f))
+        }
+        val btnPasteText = makeSmallBtn("Paste Txt", Color.parseColor("#1E293B"), Color.WHITE, padHDp = 6f, textSp = 10f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(24f), 1.1f).apply { marginEnd = dp(3f) }
+            setOnClickListener { pasteTextAndSearchGoogle() }
+        }
+        val btnClipImg = makeSmallBtn("Clip Img", Color.parseColor("#0B4FD6"), Color.WHITE, padHDp = 6f, textSp = 10f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(24f), 1.05f).apply { marginEnd = dp(3f) }
+            setOnClickListener { loadClipboardImageForGoogle() }
+        }
+        val btnScreenSearch = makeSmallBtn("Screen", Color.parseColor("#0284C7"), Color.WHITE, padHDp = 6f, textSp = 10f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(24f), 0.95f).apply { marginEnd = dp(3f) }
+            setOnClickListener { beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN) }
+        }
+        val btnImgPage = makeSmallBtn("Upload", Color.parseColor("#334155"), Color.WHITE, padHDp = 6f, textSp = 10f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(24f), 0.95f).apply { marginEnd = dp(3f) }
+            setOnClickListener {
+                setGoogleFocusable(false)
+                googleWebView?.loadUrl(GOOGLE_IMAGES_URL)
+                showToast("Google camera/upload icon tap karein")
+            }
+        }
+        val btnShareImg = makeSmallBtn("Share", Color.parseColor("#0F766E"), Color.WHITE, padHDp = 6f, textSp = 10f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(24f), 0.9f)
+            setOnClickListener { shareLastGoogleImage() }
+        }
+        chipRow.addView(btnPasteText)
+        chipRow.addView(btnClipImg)
+        chipRow.addView(btnScreenSearch)
+        chipRow.addView(btnImgPage)
+        chipRow.addView(btnShareImg)
+
+        // Ready image status banner
+        val readyStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#DCFCE7"))
+            setPadding(dp(8f), dp(3f), dp(6f), dp(3f))
+        }
+        val readyLabel = TextView(this).apply {
+            text = "Image ready ✓ — Upload/camera icon tap karein (auto-attach)"
+            setTextColor(Color.parseColor("#166534"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnClearReady = TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#166534"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(6f), 0, dp(2f), 0)
+            setOnClickListener {
+                pendingGoogleImageUri = null
+                updateGoogleReadyBanner()
+            }
+        }
+        readyStrip.addView(readyLabel)
+        readyStrip.addView(btnClearReady)
+        googleReadyStrip = readyStrip
+        googleReadyLabel = readyLabel
 
         val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -1900,8 +2267,8 @@ class FloatingInkService : Service() {
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
+                    allowContentAccess = true
                     allowFileAccess = false
-                    allowContentAccess = false
                     mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     setSupportMultipleWindows(false)
                     useWideViewPort = true
@@ -1912,6 +2279,53 @@ class FloatingInkService : Service() {
                         val pb = googleProgressBar ?: return
                         pb.progress = newProgress
                         pb.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+                    }
+
+                    override fun onShowFileChooser(
+                        webView: WebView?,
+                        filePathCallback: ValueCallback<Array<Uri>>?,
+                        fileChooserParams: FileChooserParams?
+                    ): Boolean {
+                        if (filePathCallback == null) return false
+
+                        // Auto-attach clipboard or screen capture image directly without opening Gallery!
+                        val ready = pendingGoogleImageUri
+                        if (ready != null) {
+                            pendingGoogleImageUri = null
+                            updateGoogleReadyBanner()
+                            try {
+                                filePathCallback.onReceiveValue(arrayOf(ready))
+                                showToast("Image Google me attach ho gayi ✓")
+                            } catch (_: Throwable) {
+                                try { filePathCallback.onReceiveValue(null) } catch (_: Throwable) {}
+                            }
+                            return true
+                        }
+
+                        // Otherwise open system Gallery / File picker safely via FilePickerActivity
+                        try { activeFileCallback?.onReceiveValue(null) } catch (_: Throwable) {}
+                        activeFileCallback = filePathCallback
+                        FilePickerActivity.setPendingHandler { uris ->
+                            mainHandler.post {
+                                val cb = activeFileCallback
+                                activeFileCallback = null
+                                if (cb != null) {
+                                    try { cb.onReceiveValue(uris) } catch (_: Throwable) {}
+                                }
+                            }
+                        }
+                        return try {
+                            startActivity(Intent(this@FloatingInkService, FilePickerActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                            })
+                            true
+                        } catch (_: Throwable) {
+                            FilePickerActivity.setPendingHandler(null)
+                            activeFileCallback = null
+                            try { filePathCallback.onReceiveValue(null) } catch (_: Throwable) {}
+                            showToast("File picker open nahi ho paya")
+                            false
+                        }
                     }
                 }
                 webViewClient = object : WebViewClient() {
@@ -1929,7 +2343,7 @@ class FloatingInkService : Service() {
                         return true
                     }
                 }
-                loadUrl("https://www.google.com")
+                loadUrl(GOOGLE_HOME_URL)
             }
         } catch (_: Throwable) {
             showToast("System WebView available nahi hai")
@@ -1944,14 +2358,13 @@ class FloatingInkService : Service() {
             )
         )
 
-        // Bottom resize bar with left & right corner grips (12C)
         val gripBL = TextView(this).apply {
             text = "◣"
             setTextColor(Color.parseColor("#64748B"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             gravity = Gravity.BOTTOM or Gravity.START
             setPadding(dp(4f), 0, 0, dp(1f))
-            layoutParams = FrameLayout.LayoutParams(dp(26f), dp(22f), Gravity.BOTTOM or Gravity.START)
+            layoutParams = FrameLayout.LayoutParams(dp(28f), dp(24f), Gravity.BOTTOM or Gravity.START)
         }
         val gripBR = TextView(this).apply {
             text = "◢"
@@ -1959,7 +2372,7 @@ class FloatingInkService : Service() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             gravity = Gravity.BOTTOM or Gravity.END
             setPadding(0, 0, dp(4f), dp(1f))
-            layoutParams = FrameLayout.LayoutParams(dp(26f), dp(22f), Gravity.BOTTOM or Gravity.END)
+            layoutParams = FrameLayout.LayoutParams(dp(28f), dp(24f), Gravity.BOTTOM or Gravity.END)
         }
         attachGoogleResize(gripBL, gp, root, fromLeft = true)
         attachGoogleResize(gripBR, gp, root, fromLeft = false)
@@ -1967,6 +2380,8 @@ class FloatingInkService : Service() {
         wvContainer.addView(gripBR)
 
         root.addView(header)
+        root.addView(chipRow)
+        root.addView(readyStrip)
         root.addView(progress)
         root.addView(wvContainer)
 
@@ -1974,9 +2389,21 @@ class FloatingInkService : Service() {
             wm.addView(root, gp)
             googleRoot = root
             googleAdded = true
+            updateGoogleReadyBanner()
             refreshToolbarState()
         } catch (_: Throwable) {
             destroyGoogleTab()
+        }
+    }
+
+    private fun updateGoogleReadyBanner(customText: String? = null) {
+        val strip = googleReadyStrip ?: return
+        val lbl = googleReadyLabel ?: return
+        if (pendingGoogleImageUri != null) {
+            lbl.text = customText ?: "Image ready ✓ — Upload/camera icon tap karein (auto-attach)"
+            strip.visibility = View.VISIBLE
+        } else {
+            strip.visibility = View.GONE
         }
     }
 
@@ -2007,10 +2434,8 @@ class FloatingInkService : Service() {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     setGoogleFocusable(false)
-                    startX = gp.x
-                    startY = gp.y
-                    downRawX = ev.rawX
-                    downRawY = ev.rawY
+                    startX = gp.x; startY = gp.y
+                    downRawX = ev.rawX; downRawY = ev.rawY
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -2037,19 +2462,15 @@ class FloatingInkService : Service() {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     setGoogleFocusable(false)
-                    downRawX = ev.rawX
-                    downRawY = ev.rawY
-                    startX = gp.x
-                    startW = gp.width
-                    startH = gp.height
+                    downRawX = ev.rawX; downRawY = ev.rawY
+                    startX = gp.x; startW = gp.width; startH = gp.height
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val minW = min(screenW, dp(240f))
-                    val minH = min(screenH, dp(200f))
+                    val minW = min(screenW, dp(250f))
+                    val minH = min(screenH, dp(240f))
                     val dx = (ev.rawX - downRawX).roundToInt()
                     val dy = (ev.rawY - downRawY).roundToInt()
-
                     if (fromLeft) {
                         val rightEdge = startX + startW
                         val newX = (startX + dx).coerceIn(0, rightEdge - minW)
@@ -2070,15 +2491,15 @@ class FloatingInkService : Service() {
     }
 
     private fun clampGoogleParams(gp: WindowManager.LayoutParams) {
-        val minW = min(screenW, dp(240f))
-        val minH = min(screenH, dp(200f))
+        val minW = min(screenW, dp(250f))
+        val minH = min(screenH, dp(240f))
         gp.width = gp.width.coerceIn(minW, screenW)
         gp.height = gp.height.coerceIn(minH, (screenH * 0.90f).toInt().coerceAtLeast(minH))
         gp.x = gp.x.coerceIn(0, (screenW - gp.width).coerceAtLeast(0))
         gp.y = gp.y.coerceIn(0, (screenH - gp.height).coerceAtLeast(0))
     }
 
-    private fun pasteAndSearchGoogle() {
+    private fun pasteTextAndSearchGoogle() {
         try {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clip = cm.primaryClip
@@ -2086,7 +2507,7 @@ class FloatingInkService : Service() {
                 clip.getItemAt(0).coerceToText(this)?.toString()?.trim().orEmpty()
             } else ""
             if (raw.isEmpty()) {
-                showToast("Clipboard khali hai")
+                showToast("Clipboard me text nahi hai")
                 return
             }
             val q = if (raw.length > 400) raw.take(400) else raw
@@ -2095,6 +2516,64 @@ class FloatingInkService : Service() {
             loadGoogleQuery(q)
         } catch (_: Throwable) {
             showToast("Clipboard read nahi ho paya")
+        }
+    }
+
+    private fun loadClipboardImageForGoogle() {
+        ioExecutor.execute {
+            val uri = try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = cm.primaryClip
+                if (clip != null && clip.itemCount > 0) {
+                    val item = clip.getItemAt(0)
+                    val directUri = item.uri
+                    if (directUri != null) {
+                        TempImageProvider.copyUriToTempFile(this, directUri, "clip")
+                    } else {
+                        val txt = item.text?.toString()?.trim().orEmpty()
+                        if (txt.startsWith("content://")) {
+                            TempImageProvider.copyUriToTempFile(this, Uri.parse(txt), "clip")
+                        } else null
+                    }
+                } else null
+            } catch (_: Throwable) {
+                null
+            }
+
+            mainHandler.post {
+                if (serviceDestroyed) return@post
+                if (uri != null) {
+                    pendingGoogleImageUri = uri
+                    lastGoogleImageUri = uri
+                    updateGoogleReadyBanner("Clipboard img ready ✓ — camera/upload tap karein")
+                    setGoogleFocusable(false)
+                    googleWebView?.loadUrl(GOOGLE_IMAGES_URL)
+                    showToast("Clipboard image ready — Google camera icon tap karein")
+                } else {
+                    showToast("Clipboard me image nahi mili — 'Screen' button try karein")
+                }
+            }
+        }
+    }
+
+    private fun shareLastGoogleImage() {
+        val uri = pendingGoogleImageUri ?: lastGoogleImageUri
+        if (uri == null) {
+            showToast("Pehle 'Clip Img' ya 'Screen' dabayein")
+            return
+        }
+        try {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/png"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(sendIntent, "Image search / share karein").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(chooser)
+        } catch (_: Throwable) {
+            showToast("Share sheet open nahi ho paya")
         }
     }
 
@@ -2115,6 +2594,11 @@ class FloatingInkService : Service() {
 
     private fun destroyGoogleTab() {
         googleFocusable = false
+        try { activeFileCallback?.onReceiveValue(null) } catch (_: Throwable) {}
+        activeFileCallback = null
+        FilePickerActivity.setPendingHandler(null)
+        pendingGoogleImageUri = null
+
         val wv = googleWebView
         googleWebView = null
         val root = googleRoot
@@ -2122,6 +2606,8 @@ class FloatingInkService : Service() {
         googleParams = null
         googleSearchInput = null
         googleProgressBar = null
+        googleReadyStrip = null
+        googleReadyLabel = null
 
         if (wv != null) {
             try {
@@ -2139,17 +2625,27 @@ class FloatingInkService : Service() {
     }
 
     // =========================================================================
-    // 5. ON-DEMAND IN-APP SCREEN CAPTURE (11C, ANDROID 14 COMPLIANT)
+    // 5. FULL-SCREEN CAPTURE ENGINE (CROP PNG + GOOGLE DIRECT SCREEN SEARCH)
     // =========================================================================
 
-    private fun beginScreenCaptureFlow() {
+    private fun beginCaptureFlow(purpose: CapturePurpose) {
         if (captureInProgress) return
         captureInProgress = true
+        capturePurpose = purpose
 
-        googleWasOpenBeforeHide = googleAdded
+        googleWasOpenBeforeCapture = googleAdded
+        setGoogleFocusable(false)
         googleRoot?.visibility = View.INVISIBLE
-        if (isAddedExpanded) expandedRoot.visibility = View.INVISIBLE
-        if (isAddedMini) miniContainer.visibility = View.INVISIBLE
+
+        // Keep inkView VISIBLE so annotations + transparent sheet appear inside the screenshot!
+        barContainer.visibility = View.INVISIBLE
+        setResizeChromeVisible(false)
+        inkView.hideCropChrome = true
+        inkView.hideVisualGuides = true
+        if (isUiBubbleAdded) {
+            try { wm.removeView(uiBubble) } catch (_: Throwable) {}
+            isUiBubbleAdded = false
+        }
 
         mainHandler.postDelayed({
             if (serviceDestroyed) return@postDelayed
@@ -2159,21 +2655,37 @@ class FloatingInkService : Service() {
                 }
                 startActivity(i)
             } catch (_: Throwable) {
-                restoreAfterCaptureCancelled("Capture dialog open nahi hua")
+                restoreAfterCapture("Capture dialog open nahi hua")
             }
-        }, 120L)
+        }, 110L)
     }
 
-    private fun restoreAfterCaptureCancelled(toastMsg: String?) {
+    private fun restoreAfterCapture(toastMsg: String?) {
+        val purpose = capturePurpose
         captureInProgress = false
-        if (isAddedExpanded) expandedRoot.visibility = View.VISIBLE
-        if (isAddedMini) miniContainer.visibility = View.VISIBLE
-        if (googleWasOpenBeforeHide) googleRoot?.visibility = View.VISIBLE
-        googleWasOpenBeforeHide = false
+        capturePurpose = CapturePurpose.NONE
+        pendingCropRect = null
+
+        inkView.hideCropChrome = false
+        inkView.hideVisualGuides = isUiHidden || isTouchLocked
+        barContainer.visibility = if (isUiHidden || isResizeMode || isTouchLocked) View.GONE else View.VISIBLE
+        setResizeChromeVisible(isResizeMode && !isUiHidden && !isTouchLocked)
+        if (googleWasOpenBeforeCapture) {
+            googleRoot?.visibility = View.VISIBLE
+        }
+        googleWasOpenBeforeCapture = false
+
+        if (purpose == CapturePurpose.CROP_TO_GALLERY && inkView.activeTool == InkCanvasView.Tool.CROP) {
+            inkView.activeTool = InkCanvasView.Tool.PEN
+        }
+        syncUiBubbleVisibility()
+        refreshToolbarState()
         if (!toastMsg.isNullOrEmpty()) showToast(toastMsg)
     }
 
     private fun performOneShotCapture(resultCode: Int, resultData: Intent) {
+        val purpose = capturePurpose
+        val cropRectSnapshot = pendingCropRect?.let { Rect(it) }
         startForegroundCompat(includeProjection = true)
 
         val mp = try {
@@ -2184,11 +2696,12 @@ class FloatingInkService : Service() {
         }
         if (mp == null) {
             startForegroundCompat(includeProjection = false)
-            restoreAfterCaptureCancelled("Capture start nahi ho paya")
+            restoreAfterCapture("Capture start nahi ho paya")
             return
         }
         activeProjection = mp
 
+        updateScreenMetrics()
         val capW = screenW.coerceAtLeast(320)
         val capH = screenH.coerceAtLeast(480)
         val density = resources.displayMetrics.densityDpi
@@ -2199,13 +2712,12 @@ class FloatingInkService : Service() {
 
         val capturedOnce = AtomicBoolean(false)
 
-        // Android 14+ requires registering callback BEFORE createVirtualDisplay
         mp.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 if (capturedOnce.compareAndSet(false, true)) {
                     mainHandler.post {
                         cleanupCaptureResources()
-                        restoreAfterCaptureCancelled("Capture ruk gaya")
+                        restoreAfterCapture("Capture ruk gaya")
                     }
                 }
             }
@@ -2214,12 +2726,13 @@ class FloatingInkService : Service() {
         val timeout = Runnable {
             if (capturedOnce.compareAndSet(false, true)) {
                 cleanupCaptureResources()
-                restoreAfterCaptureCancelled("Capture timeout — dubara try karein")
+                restoreAfterCapture("Capture timeout — dubara try karein")
             }
         }
         captureTimeoutRunnable = timeout
-        mainHandler.postDelayed(timeout, 4000L)
+        mainHandler.postDelayed(timeout, 4500L)
 
+        // Wait ~380ms so system capture permission dialog completely disappears
         mainHandler.postDelayed({
             if (serviceDestroyed || capturedOnce.get()) return@postDelayed
             try {
@@ -2231,7 +2744,8 @@ class FloatingInkService : Service() {
                         try { img.close() } catch (_: Throwable) {}
                         return@setOnImageAvailableListener
                     }
-                    val bmp = try {
+
+                    val finalBmp = try {
                         val plane = img.planes[0]
                         val buf = plane.buffer
                         val pxStride = plane.pixelStride
@@ -2240,19 +2754,35 @@ class FloatingInkService : Service() {
                         val padW = capW + (if (pxStride > 0) rowPad / pxStride else 0)
                         val rawBmp = Bitmap.createBitmap(padW, capH, Bitmap.Config.ARGB_8888)
                         rawBmp.copyPixelsFromBuffer(buf)
-                        val cropped = if (padW != capW) {
+                        val fullBmp = if (padW != capW) {
                             Bitmap.createBitmap(rawBmp, 0, 0, capW, capH).also { rawBmp.recycle() }
                         } else rawBmp
 
-                        val maxDim = max(cropped.width, cropped.height)
-                        if (maxDim > 2048) {
-                            val ratio = 2048f / maxDim.toFloat()
-                            val sw = (cropped.width * ratio).toInt().coerceAtLeast(1)
-                            val sh = (cropped.height * ratio).toInt().coerceAtLeast(1)
-                            Bitmap.createScaledBitmap(cropped, sw, sh, true).also {
-                                if (it !== cropped) cropped.recycle()
+                        val processed = if (purpose == CapturePurpose.CROP_TO_GALLERY && cropRectSnapshot != null) {
+                            val sx = fullBmp.width.toFloat() / capW.toFloat()
+                            val sy = fullBmp.height.toFloat() / capH.toFloat()
+                            val l = (cropRectSnapshot.left * sx).roundToInt().coerceIn(0, fullBmp.width - 2)
+                            val t = (cropRectSnapshot.top * sy).roundToInt().coerceIn(0, fullBmp.height - 2)
+                            val r = (cropRectSnapshot.right * sx).roundToInt().coerceIn(l + 2, fullBmp.width)
+                            val b = (cropRectSnapshot.bottom * sy).roundToInt().coerceIn(t + 2, fullBmp.height)
+                            val cw = r - l
+                            val ch = b - t
+                            Bitmap.createBitmap(fullBmp, l, t, cw, ch).also {
+                                if (it !== fullBmp) fullBmp.recycle()
                             }
-                        } else cropped
+                        } else {
+                            // Downscale for fast Google upload if screenshot is very large
+                            val maxDim = max(fullBmp.width, fullBmp.height)
+                            if (maxDim > 1600) {
+                                val ratio = 1600f / maxDim.toFloat()
+                                val sw = (fullBmp.width * ratio).roundToInt().coerceAtLeast(1)
+                                val sh = (fullBmp.height * ratio).roundToInt().coerceAtLeast(1)
+                                Bitmap.createScaledBitmap(fullBmp, sw, sh, true).also {
+                                    if (it !== fullBmp) fullBmp.recycle()
+                                }
+                            } else fullBmp
+                        }
+                        processed
                     } catch (_: Throwable) {
                         null
                     } finally {
@@ -2261,10 +2791,25 @@ class FloatingInkService : Service() {
 
                     mainHandler.post {
                         cleanupCaptureResources()
-                        if (bmp != null) {
-                            applyCapturedBitmap(bmp)
+                        if (finalBmp == null) {
+                            restoreAfterCapture("Screenshot process nahi hua")
+                        } else if (purpose == CapturePurpose.CROP_TO_GALLERY) {
+                            restoreAfterCapture(null)
+                            saveBitmapToGallery(finalBmp)
                         } else {
-                            restoreAfterCaptureCancelled("Screenshot process nahi ho paya")
+                            val tempUri = TempImageProvider.saveBitmapAsTempPng(this, finalBmp, "screen")
+                            try { if (!finalBmp.isRecycled) finalBmp.recycle() } catch (_: Throwable) {}
+                            restoreAfterCapture(null)
+                            if (tempUri != null) {
+                                pendingGoogleImageUri = tempUri
+                                lastGoogleImageUri = tempUri
+                                if (!googleAdded) openGoogleTab()
+                                updateGoogleReadyBanner("Screen captured ✓ — camera/upload icon tap karein")
+                                googleWebView?.loadUrl(GOOGLE_IMAGES_URL)
+                                showToast("Screen ready — Google camera icon tap karein")
+                            } else {
+                                showToast("Screen image cache nahi ho payi")
+                            }
                         }
                     }
                 }, bgHandler)
@@ -2282,36 +2827,10 @@ class FloatingInkService : Service() {
             } catch (_: Throwable) {
                 if (capturedOnce.compareAndSet(false, true)) {
                     cleanupCaptureResources()
-                    restoreAfterCaptureCancelled("Screen capture error")
+                    restoreAfterCapture("Screen capture error")
                 }
             }
-        }, 220L)
-    }
-
-    private fun applyCapturedBitmap(bmp: Bitmap) {
-        captureInProgress = false
-        // Expand box to full screen so screenshot aspect ratio stays 1:1 crisp
-        expandedParams.x = 0
-        expandedParams.y = 0
-        expandedParams.width = screenW
-        expandedParams.height = screenH
-        if (isAddedExpanded) {
-            try {
-                wm.updateViewLayout(expandedRoot, expandedParams)
-                applyBarTopMargin()
-            } catch (_: Throwable) {}
-            expandedRoot.visibility = View.VISIBLE
-        }
-        if (googleWasOpenBeforeHide) googleRoot?.visibility = View.VISIBLE
-        googleWasOpenBeforeHide = false
-
-        if (!inkView.hasCapturedBitmap()) {
-            opacityBeforeCapture = inkView.sheetOpacity
-        }
-        inkView.setCapturedBitmap(bmp, resetTransform = true)
-        setSheetOpacity(0f) // Immediately reveal screenshot underneath
-        syncMoreSubBarUi()
-        showToast("Screenshot loaded — upar likhein ya Opacity badhayein")
+        }, 380L)
     }
 
     private fun cleanupCaptureResources() {
@@ -2331,7 +2850,7 @@ class FloatingInkService : Service() {
     }
 
     // =========================================================================
-    // 6. SAVE CROPPED PNG TO GALLERY
+    // 6. SAVE CROPPED FULL-SCREEN PNG TO GALLERY
     // =========================================================================
 
     private fun saveBitmapToGallery(bitmap: Bitmap) {
@@ -2392,15 +2911,16 @@ class FloatingInkService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         serviceDestroyed = true
         mainHandler.removeCallbacksAndMessages(null)
         cleanupCaptureResources()
         destroyGoogleTab()
 
         if (::wm.isInitialized) {
-            if (isAddedLock) {
-                try { wm.removeView(lockPill) } catch (_: Throwable) {}
-                isAddedLock = false
+            if (isUiBubbleAdded) {
+                try { wm.removeView(uiBubble) } catch (_: Throwable) {}
+                isUiBubbleAdded = false
             }
             if (isAddedExpanded) {
                 try { wm.removeView(expandedRoot) } catch (_: Throwable) {}
@@ -2421,4 +2941,3 @@ class FloatingInkService : Service() {
         super.onDestroy()
     }
 }
-
