@@ -4,10 +4,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
@@ -15,6 +17,7 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 class InkCanvasView(context: Context) : View(context) {
 
@@ -29,6 +32,10 @@ class InkCanvasView(context: Context) : View(context) {
     }
 
     companion object {
+        const val PAGE_W = 1000f
+        const val PAGE_H = 1414.21356f
+        const val PAGE_GAP = 40f
+        const val DEFAULT_PAGES = 6
         const val MIN_ZOOM = 0.15f
         const val MAX_ZOOM = 10.0f
     }
@@ -36,35 +43,45 @@ class InkCanvasView(context: Context) : View(context) {
     @Volatile
     private var nativePtr: Long = if (InkNative.isLoaded) InkNative.nativeCreate() else 0L
     private var inkBitmap: Bitmap? = null
-    private var capturedBitmap: Bitmap? = null
-    private val capturedWorldRect = RectF()
-
-    private val sheetWorldRect = RectF()
-    private var baseSheetW = 0f
-    private var baseSheetH = 0f
-    private var sheetInitialized = false
-    private val sheetScreenRect = RectF()
-    private val tmpRectF = RectF()
-    private val srcRect = Rect()
-    private val dstRect = Rect()
+    private var initialPageCount = DEFAULT_PAGES
+    private var pageCount = DEFAULT_PAGES
+    private var currentPageIndex = 0
+    private var initialViewportApplied = false
 
     private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val capturedPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val sheetFillPaint = Paint().apply {
         color = Color.WHITE
         style = Paint.Style.FILL
     }
     private val sheetBorderPaint = Paint().apply {
-        color = Color.argb(95, 100, 116, 139)
+        color = Color.argb(115, 100, 116, 139)
         style = Paint.Style.STROKE
         strokeWidth = dpF(1.2f)
+    }
+    private val sheetGhostBorderPaint = Paint().apply {
+        color = Color.argb(85, 56, 189, 248)
+        style = Paint.Style.STROKE
+        strokeWidth = dpF(1.1f)
+        pathEffect = DashPathEffect(floatArrayOf(dpF(6f), dpF(5f)), 0f)
     }
     private val sheetShadowPaint = Paint().apply {
         color = Color.argb(38, 15, 23, 42)
         style = Paint.Style.FILL
     }
+    private val pageNumBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(145, 15, 23, 42)
+        style = Paint.Style.FILL
+    }
+    private val pageNumTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 9.5f, resources.displayMetrics)
+        typeface = Typeface.DEFAULT_BOLD
+        textAlign = Paint.Align.CENTER
+    }
 
     private val drawMatrix = Matrix()
+    private val pageScreenRect = RectF()
+    private val tmpRectF = RectF()
     private val inkBoundsScratch = FloatArray(4)
 
     private var viewScale = 1f
@@ -88,9 +105,10 @@ class InkCanvasView(context: Context) : View(context) {
         }
 
     var penColor: Int = Color.parseColor("#0F172A")
-    var penWidthPx: Float = 8f
-    var wetness: Float = 0.85f
-    var eraserWidthPx: Float = 38f
+    // True A4 world thickness — zoom in/out preserves exact line ratio!
+    var penWidthWorld: Float = 5.0f
+    var wetness: Float = 0.70f
+    var eraserWidthWorld: Float = 40.0f
 
     var sheetOpacity: Float = 1.0f
         set(value) {
@@ -104,7 +122,16 @@ class InkCanvasView(context: Context) : View(context) {
             invalidate()
         }
 
+    var hideCropChrome: Boolean = false
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    var topViewportInsetPx: Float = dpF(68f)
+
     var onZoomChanged: ((Float) -> Unit)? = null
+    var onPageChanged: ((Int, Int) -> Unit)? = null
     var onUndoStateChanged: ((Boolean) -> Unit)? = null
     var onFeedback: ((String) -> Unit)? = null
 
@@ -119,7 +146,7 @@ class InkCanvasView(context: Context) : View(context) {
     private var lastPinchMidY = 0f
     private var didTransform = false
 
-    // Crop overlay state
+    // Crop overlay state (NO auto-crop)
     private val cropRect = RectF()
     private var cropInitialized = false
     private var cropDragMode = CropDragMode.NONE
@@ -142,7 +169,7 @@ class InkCanvasView(context: Context) : View(context) {
         strokeWidth = dpF(1f)
     }
     private val cropGridPaint = Paint().apply {
-        color = Color.argb(100, 255, 255, 255)
+        color = Color.argb(95, 255, 255, 255)
         style = Paint.Style.STROKE
         strokeWidth = dpF(0.8f)
     }
@@ -166,6 +193,10 @@ class InkCanvasView(context: Context) : View(context) {
     }
     private val sizeLabelRect = RectF()
 
+    init {
+        configureInitialPages(DEFAULT_PAGES)
+    }
+
     private fun dpF(v: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
 
@@ -179,56 +210,80 @@ class InkCanvasView(context: Context) : View(context) {
         return if (b.isRecycled) null else b
     }
 
-    private fun activeCapturedBitmap(): Bitmap? {
-        val b = capturedBitmap ?: return null
-        return if (b.isRecycled) null else b
-    }
-
-    fun hasCapturedBitmap(): Boolean = activeCapturedBitmap() != null
-
-    fun setCapturedBitmap(bmp: Bitmap?, resetTransform: Boolean = true) {
-        val prev = capturedBitmap
-        capturedBitmap = null
-        try {
-            if (prev != null && prev !== bmp && !prev.isRecycled) {
-                prev.recycle()
+    fun configureInitialPages(count: Int) {
+        initialPageCount = count.coerceIn(1, 20)
+        val ptr = nativePtr
+        if (ptr != 0L && InkNative.isLoaded) {
+            try {
+                InkNative.nativeConfigureLayout(ptr, PAGE_W, PAGE_H, PAGE_GAP, initialPageCount)
+                pageCount = InkNative.nativeGetPageCount(ptr).coerceAtLeast(1)
+            } catch (_: Throwable) {
+                pageCount = initialPageCount
             }
-        } catch (_: Throwable) {}
-
-        if (bmp == null || bmp.isRecycled) {
-            capturedWorldRect.setEmpty()
-            invalidate()
-            return
-        }
-
-        capturedBitmap = bmp
-        if (resetTransform) {
-            viewScale = 1f
-            viewOffsetX = 0f
-            viewOffsetY = 0f
-            onZoomChanged?.invoke(1f)
-        }
-        val w = if (width > 0) width.toFloat() else bmp.width.toFloat()
-        val h = if (height > 0) height.toFloat() else bmp.height.toFloat()
-        capturedWorldRect.set(0f, 0f, max(1f, w), max(1f, h))
-        if (!sheetInitialized) {
-            baseSheetW = w
-            baseSheetH = h
-            sheetWorldRect.set(0f, 0f, w, h)
-            sheetInitialized = true
         } else {
-            sheetWorldRect.union(capturedWorldRect)
+            pageCount = initialPageCount
         }
-        syncRenderAll()
+        currentPageIndex = currentPageIndex.coerceIn(0, max(0, pageCount - 1))
+        onPageChanged?.invoke(currentPageIndex + 1, pageCount)
+        if (initialViewportApplied) {
+            clampOffsets()
+            syncRenderAll()
+        }
     }
 
-    fun clearCapturedBitmap() {
-        setCapturedBitmap(null, resetTransform = false)
-        if (sheetInitialized && baseSheetW > 0f && baseSheetH > 0f) {
-            sheetWorldRect.set(0f, 0f, baseSheetW, baseSheetH)
-            expandSheetToInk()
+    fun getPageCount(): Int = pageCount
+
+    fun getCurrentPageIndex(): Int = currentPageIndex
+
+    private fun pageTopWorld(index: Int): Float = index * (PAGE_H + PAGE_GAP)
+
+    private fun totalStripHeightWorld(): Float {
+        return pageCount * PAGE_H + max(0, pageCount - 1) * PAGE_GAP
+    }
+
+    private fun clampOffsets() {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 16f || h <= 16f) return
+
+        val s = safeClamp(viewScale, MIN_ZOOM, MAX_ZOOM)
+        viewScale = s
+
+        val scaledPageW = PAGE_W * s
+        val hMargin = dpF(16f)
+        if (scaledPageW <= w - hMargin * 2f) {
+            viewOffsetX = (w - scaledPageW) * 0.5f
+        } else {
+            val minX = w - scaledPageW - hMargin
+            val maxX = hMargin
+            viewOffsetX = safeClamp(viewOffsetX, minX, maxX)
         }
-        invalidate()
+
+        val totalH = totalStripHeightWorld() * s
+        val topPad = max(dpF(24f), topViewportInsetPx)
+        val botPad = dpF(36f)
+        if (totalH <= h - topPad - botPad) {
+            viewOffsetY = topPad
+        } else {
+            val minY = h - totalH - botPad
+            val maxY = topPad
+            viewOffsetY = safeClamp(viewOffsetY, minY, maxY)
+        }
+
+        updateCurrentPageIndex()
+    }
+
+    private fun updateCurrentPageIndex() {
+        val h = height.toFloat()
+        if (h <= 0f || pageCount <= 0) return
+        val s = safeClamp(viewScale, MIN_ZOOM, MAX_ZOOM)
+        val centerWorldY = ((h * 0.5f) - viewOffsetY) / s
+        val stride = PAGE_H + PAGE_GAP
+        val idx = (centerWorldY / stride).toInt().coerceIn(0, max(0, pageCount - 1))
+        if (idx != currentPageIndex) {
+            currentPageIndex = idx
+            onPageChanged?.invoke(currentPageIndex + 1, pageCount)
+        }
     }
 
     fun canUndo(): Boolean {
@@ -238,16 +293,6 @@ class InkCanvasView(context: Context) : View(context) {
             InkNative.nativeCanUndo(ptr)
         } catch (_: Throwable) {
             false
-        }
-    }
-
-    fun getStrokeCount(): Int {
-        val ptr = nativePtr
-        if (ptr == 0L || !InkNative.isLoaded) return 0
-        return try {
-            InkNative.nativeGetStrokeCount(ptr)
-        } catch (_: Throwable) {
-            0
         }
     }
 
@@ -267,46 +312,9 @@ class InkCanvasView(context: Context) : View(context) {
         notifyUndoChanged()
     }
 
-    private fun expandSheetToInk() {
-        if (!sheetInitialized) return
-        val ptr = nativePtr
-        if (ptr == 0L || !InkNative.isLoaded) return
-        val hasInk = try {
-            InkNative.nativeGetInkBounds(ptr, viewScale, viewOffsetX, viewOffsetY, true, inkBoundsScratch)
-        } catch (_: Throwable) {
-            false
-        }
-        if (hasInk) {
-            val pad = dpF(24f)
-            sheetWorldRect.union(
-                inkBoundsScratch[0] - pad,
-                inkBoundsScratch[1] - pad,
-                inkBoundsScratch[2] + pad,
-                inkBoundsScratch[3] + pad
-            )
-        }
-    }
-
-    private fun mapWorldRectToScreen(world: RectF, out: RectF) {
-        val s = if (viewScale.isFinite() && viewScale > 0.01f) viewScale else 1f
-        out.set(
-            world.left * s + viewOffsetX,
-            world.top * s + viewOffsetY,
-            world.right * s + viewOffsetX,
-            world.bottom * s + viewOffsetY
-        )
-    }
-
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w < 8 || h < 8) return
-
-        if (!sheetInitialized) {
-            baseSheetW = w.toFloat()
-            baseSheetH = h.toFloat()
-            sheetWorldRect.set(0f, 0f, baseSheetW, baseSheetH)
-            sheetInitialized = true
-        }
 
         val cur = activeBitmap()
         if (cur == null || cur.width != w || cur.height != h) {
@@ -318,47 +326,78 @@ class InkCanvasView(context: Context) : View(context) {
             }
             if (newBmp != null) {
                 inkBitmap = newBmp
-                try {
-                    cur?.recycle()
-                } catch (_: Throwable) {}
-                syncRenderAll()
+                try { cur?.recycle() } catch (_: Throwable) {}
             }
         }
+
+        if (!initialViewportApplied) {
+            initialViewportApplied = true
+            val hMargin = dpF(8f)
+            val availW = max(120f, w.toFloat() - hMargin * 2f)
+            viewScale = safeClamp(availW / PAGE_W, MIN_ZOOM, MAX_ZOOM)
+            viewOffsetX = (w.toFloat() - PAGE_W * viewScale) * 0.5f
+            viewOffsetY = topViewportInsetPx
+            clampOffsets()
+            onZoomChanged?.invoke(viewScale)
+            onPageChanged?.invoke(currentPageIndex + 1, pageCount)
+        } else {
+            clampOffsets()
+        }
+
         if (cropInitialized) clampCropRect()
+        syncRenderAll()
     }
 
     override fun onDraw(canvas: Canvas) {
         try {
-            val cap = activeCapturedBitmap()
-            if (cap != null && !capturedWorldRect.isEmpty) {
-                mapWorldRectToScreen(capturedWorldRect, tmpRectF)
-                canvas.drawBitmap(cap, null, tmpRectF, capturedPaint)
-            }
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
 
-            if (sheetInitialized && !sheetWorldRect.isEmpty) {
-                mapWorldRectToScreen(sheetWorldRect, sheetScreenRect)
-                val alpha = (sheetOpacity * 255f).toInt().coerceIn(0, 255)
-                if (alpha > 0) {
-                    val showBorder = !hideVisualGuides &&
-                        (sheetScreenRect.left > 0.5f || sheetScreenRect.top > 0.5f ||
-                            sheetScreenRect.right < width - 0.5f || sheetScreenRect.bottom < height - 0.5f)
-                    if (showBorder && cap == null) {
-                        val sh = dpF(3f)
-                        tmpRectF.set(
-                            sheetScreenRect.left + sh,
-                            sheetScreenRect.top + sh,
-                            sheetScreenRect.right + sh,
-                            sheetScreenRect.bottom + sh
-                        )
-                        sheetShadowPaint.alpha = (alpha * 38) / 255
+            val s = safeClamp(viewScale, MIN_ZOOM, MAX_ZOOM)
+            val fillAlpha = (sheetOpacity * 255f).roundToInt().coerceIn(0, 255)
+            val sh = dpF(3f)
+
+            for (i in 0 until pageCount) {
+                val pTop = pageTopWorld(i)
+                val sx0 = viewOffsetX
+                val sx1 = PAGE_W * s + viewOffsetX
+                val sy0 = pTop * s + viewOffsetY
+                val sy1 = (pTop + PAGE_H) * s + viewOffsetY
+                if (sy1 < -sh || sy0 > h + sh || sx1 < -sh || sx0 > w + sh) continue
+
+                pageScreenRect.set(sx0, sy0, sx1, sy1)
+
+                if (fillAlpha > 0) {
+                    if (!hideVisualGuides) {
+                        tmpRectF.set(sx0 + sh, sy0 + sh, sx1 + sh, sy1 + sh)
+                        sheetShadowPaint.alpha = (fillAlpha * 38) / 255
                         canvas.drawRect(tmpRectF, sheetShadowPaint)
                     }
-                    sheetFillPaint.alpha = alpha
-                    canvas.drawRect(sheetScreenRect, sheetFillPaint)
-                    if (showBorder) {
-                        sheetBorderPaint.alpha = (alpha * 110) / 255
-                        canvas.drawRect(sheetScreenRect, sheetBorderPaint)
+                    sheetFillPaint.alpha = fillAlpha
+                    canvas.drawRect(pageScreenRect, sheetFillPaint)
+                    if (!hideVisualGuides) {
+                        sheetBorderPaint.alpha = (fillAlpha * 115) / 255
+                        canvas.drawRect(pageScreenRect, sheetBorderPaint)
                     }
+                } else if (!hideVisualGuides) {
+                    // Subtle dashed edge guide when sheet is 0% transparent so A4 boundaries stay visible
+                    canvas.drawRect(pageScreenRect, sheetGhostBorderPaint)
+                }
+
+                // Small page number tag inside top-right corner when zoomed enough & guides visible
+                if (!hideVisualGuides && pageScreenRect.width() > dpF(110f)) {
+                    val label = "${i + 1}/$pageCount"
+                    val tw = pageNumTextPaint.measureText(label)
+                    val pw = tw + dpF(10f)
+                    val ph = dpF(15f)
+                    val pr = sx1 - dpF(6f)
+                    val pt = sy0 + dpF(6f)
+                    tmpRectF.set(pr - pw, pt, pr, pt + ph)
+                    canvas.drawRoundRect(tmpRectF, dpF(7.5f), dpF(7.5f), pageNumBgPaint)
+                    val fm = pageNumTextPaint.fontMetrics
+                    val ty = tmpRectF.centerY() - (fm.ascent + fm.descent) * 0.5f
+                    canvas.drawText(label, tmpRectF.centerX(), ty, pageNumTextPaint)
                 }
             }
 
@@ -377,11 +416,11 @@ class InkCanvasView(context: Context) : View(context) {
                 }
             }
 
-            if (activeTool == Tool.CROP) {
+            if (activeTool == Tool.CROP && !hideCropChrome) {
                 drawCropOverlay(canvas)
             }
         } catch (_: Throwable) {
-            // Guard UI frame against unexpected draw errors
+            // Safe frame recovery
         }
     }
 
@@ -440,7 +479,7 @@ class InkCanvasView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 40f || h <= 40f) return
         if (!cropInitialized) {
-            cropRect.set(w * 0.14f, h * 0.22f, w * 0.86f, h * 0.78f)
+            cropRect.set(w * 0.12f, h * 0.22f, w * 0.88f, h * 0.72f)
             cropInitialized = true
         }
         clampCropRect()
@@ -461,6 +500,17 @@ class InkCanvasView(context: Context) : View(context) {
         cropRect.top = safeClamp(cropRect.top, 0f, h - minSize)
         cropRect.right = safeClamp(cropRect.right, cropRect.left + minSize, w)
         cropRect.bottom = safeClamp(cropRect.bottom, cropRect.top + minSize, h)
+    }
+
+    fun getCropRectOnScreen(): Rect {
+        ensureCropRectValid()
+        val loc = IntArray(2)
+        getLocationOnScreen(loc)
+        val l = (loc[0] + cropRect.left).roundToInt()
+        val t = (loc[1] + cropRect.top).roundToInt()
+        val r = (loc[0] + cropRect.right).roundToInt()
+        val b = (loc[1] + cropRect.bottom).roundToInt()
+        return Rect(l, t, max(l + 4, r), max(t + 4, b))
     }
 
     private fun detectCropDragMode(x: Float, y: Float): CropDragMode {
@@ -598,7 +648,7 @@ class InkCanvasView(context: Context) : View(context) {
                         eraseGestureOpen = true
                         if (InkNative.nativeEraseStrokeAt(
                                 ptr, bmp, evX, evY,
-                                eraserWidthPx, viewScale, viewOffsetX, viewOffsetY
+                                eraserWidthWorld, viewScale, viewOffsetX, viewOffsetY
                             )
                         ) {
                             invalidate()
@@ -607,20 +657,26 @@ class InkCanvasView(context: Context) : View(context) {
                         if (renderScale != viewScale || renderOffsetX != viewOffsetX || renderOffsetY != viewOffsetY) {
                             syncRenderAll()
                         }
-                        gestureMode = GestureMode.DRAW
-                        drawingActive = true
-                        strokeStartTimeMs = event.eventTime
                         val isAreaEraser = activeTool == Tool.ERASER_AREA
-                        InkNative.nativeBeginStroke(
+                        val started = InkNative.nativeBeginStroke(
                             ptr, bmp,
                             if (isAreaEraser) 1 else 0,
                             penColor,
                             evX, evY, event.eventTime,
-                            if (isAreaEraser) eraserWidthPx else penWidthPx,
+                            if (isAreaEraser) eraserWidthWorld else penWidthWorld,
                             wetness,
                             viewScale, viewOffsetX, viewOffsetY
                         )
-                        invalidate()
+                        if (started) {
+                            gestureMode = GestureMode.DRAW
+                            drawingActive = true
+                            strokeStartTimeMs = event.eventTime
+                            invalidate()
+                        } else {
+                            // Outside A4 page — ignore drawing, still allow 2-finger pinch/scroll
+                            gestureMode = GestureMode.WAIT_UP
+                            drawingActive = false
+                        }
                     }
                     true
                 }
@@ -633,7 +689,6 @@ class InkCanvasView(context: Context) : View(context) {
                                 InkNative.nativeCancelStroke(ptr, bmp, viewScale, viewOffsetX, viewOffsetY)
                             } else {
                                 InkNative.nativeEndStroke(ptr, bmp, viewScale, viewOffsetX, viewOffsetY)
-                                if (activeTool == Tool.PEN) expandSheetToInk()
                             }
                             drawingActive = false
                             notifyUndoChanged()
@@ -667,6 +722,7 @@ class InkCanvasView(context: Context) : View(context) {
                                     viewOffsetX = midX - (lastPinchMidX - viewOffsetX) * actualRatio
                                     viewOffsetY = midY - (lastPinchMidY - viewOffsetY) * actualRatio
                                     viewScale = newScale
+                                    clampOffsets()
 
                                     lastPinchSpan = span
                                     lastPinchMidX = midX
@@ -683,8 +739,8 @@ class InkCanvasView(context: Context) : View(context) {
                             viewOffsetY += (evY - lastPanY)
                             lastPanX = evX
                             lastPanY = evY
+                            clampOffsets()
                             didTransform = true
-                            onZoomChanged?.invoke(viewScale)
                             invalidate()
                         }
 
@@ -697,19 +753,19 @@ class InkCanvasView(context: Context) : View(context) {
                                     if (hx.isFinite() && hy.isFinite() &&
                                         InkNative.nativeEraseStrokeAt(
                                             ptr, bmp, hx, hy,
-                                            eraserWidthPx, viewScale, viewOffsetX, viewOffsetY
+                                            eraserWidthWorld, viewScale, viewOffsetX, viewOffsetY
                                         )
                                     ) erased = true
                                 }
                                 if (InkNative.nativeEraseStrokeAt(
                                         ptr, bmp, evX, evY,
-                                        eraserWidthPx, viewScale, viewOffsetX, viewOffsetY
+                                        eraserWidthWorld, viewScale, viewOffsetX, viewOffsetY
                                     )
                                 ) erased = true
                                 if (erased) invalidate()
                             } else if (drawingActive) {
                                 val isAreaEraser = activeTool == Tool.ERASER_AREA
-                                val widthVal = if (isAreaEraser) eraserWidthPx else penWidthPx
+                                val widthVal = if (isAreaEraser) eraserWidthWorld else penWidthWorld
                                 for (h in 0 until event.historySize) {
                                     val hx = event.getHistoricalX(h)
                                     val hy = event.getHistoricalY(h)
@@ -746,13 +802,13 @@ class InkCanvasView(context: Context) : View(context) {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (drawingActive) {
                         InkNative.nativeEndStroke(ptr, bmp, viewScale, viewOffsetX, viewOffsetY)
-                        if (activeTool == Tool.PEN) expandSheetToInk()
                         drawingActive = false
                         notifyUndoChanged()
                         invalidate()
                     }
                     endEraseGestureSafe()
                     if (didTransform) {
+                        clampOffsets()
                         syncRenderAll()
                         didTransform = false
                     }
@@ -770,19 +826,62 @@ class InkCanvasView(context: Context) : View(context) {
         }
     }
 
-    fun undo(): Boolean {
+    fun addPageAfterCurrent(): Boolean {
+        val ptr = nativePtr
+        if (ptr == 0L || !InkNative.isLoaded) return false
+        return try {
+            val insertedIdx = InkNative.nativeAddPage(ptr, currentPageIndex)
+            if (insertedIdx >= 0) {
+                pageCount = InkNative.nativeGetPageCount(ptr).coerceAtLeast(1)
+                currentPageIndex = insertedIdx.coerceIn(0, max(0, pageCount - 1))
+                // Scroll smoothly to the newly added blank page
+                viewOffsetY = topViewportInsetPx - pageTopWorld(currentPageIndex) * viewScale
+                clampOffsets()
+                syncRenderAll()
+                onPageChanged?.invoke(currentPageIndex + 1, pageCount)
+                notifyUndoChanged()
+                true
+            } else {
+                onFeedback?.invoke("Max 20 pages limit")
+                false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun deleteCurrentPage(): Boolean {
+        val bmp = activeBitmap() ?: return false
+        val ptr = nativePtr
+        if (ptr == 0L || !InkNative.isLoaded) return false
+        if (pageCount <= 1) {
+            onFeedback?.invoke("Kam se kam 1 page rahega")
+            return false
+        }
+        return try {
+            val ok = InkNative.nativeDeletePage(ptr, bmp, currentPageIndex, viewScale, viewOffsetX, viewOffsetY)
+            if (ok) {
+                pageCount = InkNative.nativeGetPageCount(ptr).coerceAtLeast(1)
+                currentPageIndex = currentPageIndex.coerceIn(0, max(0, pageCount - 1))
+                clampOffsets()
+                syncRenderAll()
+                onPageChanged?.invoke(currentPageIndex + 1, pageCount)
+                notifyUndoChanged()
+            }
+            ok
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun clearCurrentPage(): Boolean {
         val bmp = activeBitmap() ?: return false
         val ptr = nativePtr
         if (ptr == 0L || !InkNative.isLoaded) return false
         return try {
             endEraseGestureSafe()
-            val ok = InkNative.nativeUndo(ptr, bmp, viewScale, viewOffsetX, viewOffsetY)
+            val ok = InkNative.nativeClearPage(ptr, bmp, currentPageIndex, viewScale, viewOffsetX, viewOffsetY)
             if (ok) {
-                if (sheetInitialized && baseSheetW > 0f && baseSheetH > 0f) {
-                    sheetWorldRect.set(0f, 0f, baseSheetW, baseSheetH)
-                    if (!capturedWorldRect.isEmpty) sheetWorldRect.union(capturedWorldRect)
-                    expandSheetToInk()
-                }
                 renderScale = viewScale
                 renderOffsetX = viewOffsetX
                 renderOffsetY = viewOffsetY
@@ -795,180 +894,101 @@ class InkCanvasView(context: Context) : View(context) {
         }
     }
 
-    fun fitToContent(topPaddingPx: Float = dpF(56f)) {
+    fun clearAll() {
+        val bmp = activeBitmap() ?: return
         val ptr = nativePtr
+        if (ptr == 0L || !InkNative.isLoaded) return
+        try {
+            endEraseGestureSafe()
+            InkNative.nativeClearAll(ptr, bmp)
+            renderScale = viewScale
+            renderOffsetX = viewOffsetX
+            renderOffsetY = viewOffsetY
+            notifyUndoChanged()
+            invalidate()
+        } catch (_: Throwable) {}
+    }
+
+    fun undo(): Boolean {
+        val bmp = activeBitmap() ?: return false
+        val ptr = nativePtr
+        if (ptr == 0L || !InkNative.isLoaded) return false
+        return try {
+            endEraseGestureSafe()
+            val ok = InkNative.nativeUndo(ptr, bmp, viewScale, viewOffsetX, viewOffsetY)
+            if (ok) {
+                pageCount = InkNative.nativeGetPageCount(ptr).coerceAtLeast(1)
+                currentPageIndex = currentPageIndex.coerceIn(0, max(0, pageCount - 1))
+                clampOffsets()
+                syncRenderAll()
+                onPageChanged?.invoke(currentPageIndex + 1, pageCount)
+            }
+            notifyUndoChanged()
+            ok
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun fitToContent() {
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 40f || h <= 40f) return
 
-        var hasBounds = false
+        val ptr = nativePtr
         var minX = 0f
         var minY = 0f
-        var maxX = 0f
-        var maxY = 0f
+        var maxX = PAGE_W
+        var maxY = PAGE_H
+        var hasInk = false
 
         if (ptr != 0L && InkNative.isLoaded) {
-            val found = try {
-                InkNative.nativeGetInkBounds(ptr, viewScale, viewOffsetX, viewOffsetY, true, inkBoundsScratch)
+            hasInk = try {
+                InkNative.nativeGetInkBounds(ptr, -1, viewScale, viewOffsetX, viewOffsetY, true, inkBoundsScratch)
             } catch (_: Throwable) {
                 false
             }
-            if (found) {
-                minX = inkBoundsScratch[0]
+            if (hasInk) {
+                minX = min(0f, inkBoundsScratch[0])
+                maxX = max(PAGE_W, inkBoundsScratch[2])
                 minY = inkBoundsScratch[1]
-                maxX = inkBoundsScratch[2]
                 maxY = inkBoundsScratch[3]
-                hasBounds = true
             }
         }
 
-        if (activeCapturedBitmap() != null && !capturedWorldRect.isEmpty) {
-            if (!hasBounds) {
-                minX = capturedWorldRect.left
-                minY = capturedWorldRect.top
-                maxX = capturedWorldRect.right
-                maxY = capturedWorldRect.bottom
-                hasBounds = true
-            } else {
-                minX = min(minX, capturedWorldRect.left)
-                minY = min(minY, capturedWorldRect.top)
-                maxX = max(maxX, capturedWorldRect.right)
-                maxY = max(maxY, capturedWorldRect.bottom)
-            }
+        if (!hasInk) {
+            // Fit current A4 page neatly inside viewport
+            minY = pageTopWorld(currentPageIndex)
+            maxY = minY + PAGE_H
         }
 
-        if (!hasBounds) {
-            resetView()
-            onFeedback?.invoke("Fit: board khali hai")
-            return
-        }
-
-        val pad = dpF(16f)
-        val safeTop = safeClamp(topPaddingPx, 0f, h * 0.45f)
+        val pad = dpF(12f)
+        val topPad = max(dpF(20f), topViewportInsetPx)
         val availW = max(24f, w - pad * 2f)
-        val availH = max(24f, h - safeTop - pad)
+        val availH = max(24f, h - topPad - pad)
         val contentW = max(12f, maxX - minX)
         val contentH = max(12f, maxY - minY)
 
-        val targetScale = safeClamp(min(availW / contentW, availH / contentH), MIN_ZOOM, MAX_ZOOM)
+        viewScale = safeClamp(min(availW / contentW, availH / contentH), MIN_ZOOM, MAX_ZOOM)
         val cx = (minX + maxX) * 0.5f
         val cy = (minY + maxY) * 0.5f
-        val targetCenterX = w * 0.5f
-        val targetCenterY = safeTop + (h - safeTop - pad) * 0.5f
-
-        viewScale = targetScale
-        viewOffsetX = targetCenterX - cx * targetScale
-        viewOffsetY = targetCenterY - cy * targetScale
+        viewOffsetX = w * 0.5f - cx * viewScale
+        viewOffsetY = topPad + availH * 0.5f - cy * viewScale
+        clampOffsets()
         onZoomChanged?.invoke(viewScale)
         syncRenderAll()
     }
 
-    fun autoCropToInk() {
+    fun resetView() {
         val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 20f || h <= 20f) return
-
-        var found = false
-        var l = 0f
-        var t = 0f
-        var r = 0f
-        var b = 0f
-
-        val ptr = nativePtr
-        if (ptr != 0L && InkNative.isLoaded) {
-            val inkFound = try {
-                InkNative.nativeGetInkBounds(ptr, viewScale, viewOffsetX, viewOffsetY, false, inkBoundsScratch)
-            } catch (_: Throwable) {
-                false
-            }
-            if (inkFound) {
-                l = inkBoundsScratch[0]
-                t = inkBoundsScratch[1]
-                r = inkBoundsScratch[2]
-                b = inkBoundsScratch[3]
-                found = true
-            }
-        }
-
-        if (activeCapturedBitmap() != null && !capturedWorldRect.isEmpty) {
-            mapWorldRectToScreen(capturedWorldRect, tmpRectF)
-            if (!found) {
-                l = tmpRectF.left
-                t = tmpRectF.top
-                r = tmpRectF.right
-                b = tmpRectF.bottom
-                found = true
-            } else {
-                l = min(l, tmpRectF.left)
-                t = min(t, tmpRectF.top)
-                r = max(r, tmpRectF.right)
-                b = max(b, tmpRectF.bottom)
-            }
-        }
-
-        if (!found) {
-            cropInitialized = false
-            ensureCropRectValid()
-            onFeedback?.invoke("Koi drawing nahi mili")
-            invalidate()
-            return
-        }
-
-        val pad = dpF(16f)
-        cropRect.set(
-            safeClamp(l - pad, 0f, w),
-            safeClamp(t - pad, 0f, h),
-            safeClamp(r + pad, 0f, w),
-            safeClamp(b + pad, 0f, h)
-        )
-        cropInitialized = true
-        clampCropRect()
-        invalidate()
-    }
-
-    fun exportCroppedBitmap(saveTransparent: Boolean, includeCaptured: Boolean = true): Bitmap? {
+        if (w <= 20f) return
+        val hMargin = dpF(8f)
+        viewScale = safeClamp((w - hMargin * 2f) / PAGE_W, MIN_ZOOM, MAX_ZOOM)
+        viewOffsetX = (w - PAGE_W * viewScale) * 0.5f
+        viewOffsetY = topViewportInsetPx - pageTopWorld(currentPageIndex) * viewScale
+        clampOffsets()
+        onZoomChanged?.invoke(viewScale)
         syncRenderAll()
-        val bmp = activeBitmap() ?: return null
-        ensureCropRectValid()
-        val bw = bmp.width
-        val bh = bmp.height
-        if (bw < 4 || bh < 4) return null
-
-        val left = cropRect.left.toInt().coerceIn(0, max(0, bw - 1))
-        val top = cropRect.top.toInt().coerceIn(0, max(0, bh - 1))
-        val right = cropRect.right.toInt().coerceIn(left + 1, bw)
-        val bottom = cropRect.bottom.toInt().coerceIn(top + 1, bh)
-        val cw = right - left
-        val ch = bottom - top
-        if (cw < 4 || ch < 4) return null
-
-        return try {
-            val out = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(out)
-            if (!saveTransparent) {
-                canvas.drawColor(Color.WHITE)
-            }
-            val cap = if (includeCaptured) activeCapturedBitmap() else null
-            if (cap != null && !capturedWorldRect.isEmpty) {
-                mapWorldRectToScreen(capturedWorldRect, tmpRectF)
-                tmpRectF.offset(-left.toFloat(), -top.toFloat())
-                canvas.drawBitmap(cap, null, tmpRectF, capturedPaint)
-
-                if (sheetOpacity > 0f && !sheetWorldRect.isEmpty) {
-                    mapWorldRectToScreen(sheetWorldRect, sheetScreenRect)
-                    sheetScreenRect.offset(-left.toFloat(), -top.toFloat())
-                    sheetFillPaint.alpha = (sheetOpacity * 255f).toInt().coerceIn(0, 255)
-                    canvas.drawRect(sheetScreenRect, sheetFillPaint)
-                }
-            }
-            srcRect.set(left, top, right, bottom)
-            dstRect.set(0, 0, cw, ch)
-            canvas.drawBitmap(bmp, srcRect, dstRect, null)
-            out
-        } catch (_: Throwable) {
-            onFeedback?.invoke("Crop memory error — chhota area chunein")
-            null
-        }
     }
 
     fun syncRenderAll() {
@@ -981,54 +1001,19 @@ class InkCanvasView(context: Context) : View(context) {
             renderOffsetY = viewOffsetY
             InkNative.nativeRenderAll(ptr, bmp, renderScale, renderOffsetX, renderOffsetY)
             invalidate()
-        } catch (_: Throwable) {
-            // Safe ignore
-        }
-    }
-
-    fun resetView() {
-        viewScale = 1f
-        viewOffsetX = 0f
-        viewOffsetY = 0f
-        onZoomChanged?.invoke(1f)
-        syncRenderAll()
-    }
-
-    fun clearAll() {
-        val bmp = activeBitmap() ?: return
-        val ptr = nativePtr
-        if (ptr == 0L || !InkNative.isLoaded) return
-        try {
-            endEraseGestureSafe()
-            InkNative.nativeClearAll(ptr, bmp)
-            if (sheetInitialized && baseSheetW > 0f && baseSheetH > 0f && activeCapturedBitmap() == null) {
-                sheetWorldRect.set(0f, 0f, baseSheetW, baseSheetH)
-            }
-            notifyUndoChanged()
-            invalidate()
-        } catch (_: Throwable) {
-            // Safe ignore
-        }
+        } catch (_: Throwable) {}
     }
 
     fun release() {
         val ptr = nativePtr
         nativePtr = 0L
         if (ptr != 0L && InkNative.isLoaded) {
-            try {
-                InkNative.nativeDestroy(ptr)
-            } catch (_: Throwable) {}
+            try { InkNative.nativeDestroy(ptr) } catch (_: Throwable) {}
         }
         val b = inkBitmap
         inkBitmap = null
         try {
             if (b != null && !b.isRecycled) b.recycle()
         } catch (_: Throwable) {}
-        val c = capturedBitmap
-        capturedBitmap = null
-        try {
-            if (c != null && !c.isRecycled) c.recycle()
-        } catch (_: Throwable) {}
     }
 }
-
