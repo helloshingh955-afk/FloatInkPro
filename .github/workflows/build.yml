@@ -1,18 +1,9 @@
-FloatInkPro/
-├── .github/workflows/build.yml
-├── settings.gradle.kts
-├── build.gradle.kts
-├── gradle.properties
-└── app/
-    ├── build.gradle.kts
-    └── src/main/cpp/
-        ├── CMakeLists.txt
-        └── ink_engine.cpp
 name: Build FloatInkPro APK
 
 on:
   push:
-    branches: [ main ]
+    branches:
+      - main
   workflow_dispatch:
 
 jobs:
@@ -41,7 +32,7 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build FloatInkPro APK (C++17 O3)
+      - name: Build FloatInkPro APK
         run: gradle assembleDebug --no-daemon
 
       - name: Upload APK
@@ -49,5 +40,3 @@ jobs:
         with:
           name: FloatInkPro-APK
           path: app/build/outputs/apk/debug/app-debug.apk
-
-
