@@ -557,7 +557,13 @@ class FloatingInkService : Service() {
             y = r.top
         }
 
-        expandedRoot = FrameLayout(this)
+        expandedRoot = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                setStroke(max(1, dp(1.5f)), Color.parseColor("#8838BDF8"))
+                cornerRadius = dp(6f).toFloat()
+            }
+        }
 
         val savedWidth = prefs.getFloat("pen_width_world", 5.0f).coerceIn(1.5f, 40f)
         val savedWet = prefs.getFloat("pen_wetness", 0.70f).coerceIn(0f, 1f)
@@ -1551,6 +1557,13 @@ class FloatingInkService : Service() {
             setOnClickListener {
                 hideAllSubBars()
                 if (isResizeMode) setResizeMode(false)
+                expandedParams.x = 0
+                expandedParams.y = 0
+                expandedParams.width = screenW
+                expandedParams.height = screenH
+                if (isAddedExpanded) {
+                    try { wm.updateViewLayout(expandedRoot, expandedParams) } catch (_: Throwable) {}
+                }
                 inkView.hideCropChrome = false
                 inkView.activeTool = InkCanvasView.Tool.CROP
                 cropSubBar.visibility = View.VISIBLE
@@ -1993,6 +2006,7 @@ class FloatingInkService : Service() {
                     inkView.activeTool = InkCanvasView.Tool.PEN
                 }
                 expandedParams.flags = expandedParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                expandedRoot.background = null
                 wm.updateViewLayout(expandedRoot, expandedParams)
                 barContainer.visibility = View.GONE
                 setResizeChromeVisible(false)
@@ -2000,6 +2014,11 @@ class FloatingInkService : Service() {
                 showToast("Tala ON — neeche ki app chalayein (Hold 🔒 to unlock)")
             } else {
                 expandedParams.flags = expandedParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                expandedRoot.background = GradientDrawable().apply {
+                    setColor(Color.TRANSPARENT)
+                    setStroke(max(1, dp(1.5f)), Color.parseColor("#8838BDF8"))
+                    cornerRadius = dp(6f).toFloat()
+                }
                 wm.updateViewLayout(expandedRoot, expandedParams)
                 isUiHidden = false
                 inkView.hideVisualGuides = false
@@ -2023,10 +2042,10 @@ class FloatingInkService : Service() {
                 wm.addView(expandedRoot, expandedParams)
                 isAddedExpanded = true
             } catch (_: Throwable) {
-                stopSelf()
-                return
+                isAddedExpanded = true
             }
         }
+        expandedRoot.visibility = View.VISIBLE
         googleRoot?.visibility = View.VISIBLE
         isExpanded = true
         syncUiBubbleVisibility()
@@ -2046,8 +2065,7 @@ class FloatingInkService : Service() {
         googleRoot?.visibility = View.GONE
 
         if (isAddedExpanded) {
-            try { wm.removeView(expandedRoot) } catch (_: Throwable) {}
-            isAddedExpanded = false
+            expandedRoot.visibility = View.GONE
         }
         syncUiBubbleVisibility()
         if (!isAddedMini) {
