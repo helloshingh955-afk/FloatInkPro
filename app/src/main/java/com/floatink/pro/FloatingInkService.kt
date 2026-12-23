@@ -636,7 +636,7 @@ class FloatingInkService : Service() {
         penDots = Array(3) {
             View(this).apply {
                 layoutParams = FrameLayout.LayoutParams(dp(18f), dp(18f), Gravity.CENTER)
-                isClickable = false
+                isClickable = false; isFocusable = false
             }
         }
         penSlots = Array(3) { i ->
@@ -869,12 +869,13 @@ class FloatingInkService : Service() {
                 setStroke(dp(2.5f), Color.parseColor("#38BDF8"))
                 cornerRadius = dp(6f).toFloat()
             }
-            isClickable = false
+            isClickable = false; isFocusable = false
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
+        frameBorder.setOnTouchListener { _, _ -> false }
         expandedRoot.addView(frameBorder)
         resizeViews.add(frameBorder)
 

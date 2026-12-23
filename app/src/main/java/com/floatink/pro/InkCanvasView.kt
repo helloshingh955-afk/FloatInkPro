@@ -40,15 +40,13 @@ class InkCanvasView(context: Context) : View(context) {
             val (x0, y0) = points[0]
             path.moveTo(x0, y0)
             if (points.size == 1) {
-                path.lineTo(x0 + 0.1f, y0 + 0.1f)
+                path.lineTo(x0 + 0.5f, y0 + 0.5f)
                 return
             }
             for (i in 1 until points.size) {
                 val (px, py) = points[i - 1]
                 val (cx, cy) = points[i]
-                val mx = (px + cx) * 0.5f
-                val my = (py + cy) * 0.5f
-                path.quadTo(px, py, mx, my)
+                path.quadTo(px, py, (px + cx) * 0.5f, (py + cy) * 0.5f)
             }
             val (lx, ly) = points.last()
             path.lineTo(lx, ly)
@@ -57,7 +55,7 @@ class InkCanvasView(context: Context) : View(context) {
 
     companion object {
         const val DEFAULT_PAGES = 1
-        const val MIN_ZOOM = 0.20f
+        const val MIN_ZOOM = 0.25f
         const val MAX_ZOOM = 10.0f
     }
 
@@ -70,16 +68,17 @@ class InkCanvasView(context: Context) : View(context) {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
-    }
-    private val sheetFillPaint = Paint().apply {
-        color = Color.WHITE
-        style = Paint.Style.FILL
+        isDither = true
     }
     private val erasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
         color = Color.WHITE
+    }
+    private val sheetFillPaint = Paint().apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
     }
 
     private var viewScale = 1f
@@ -94,7 +93,7 @@ class InkCanvasView(context: Context) : View(context) {
         }
 
     var penColor: Int = Color.parseColor("#0F172A")
-    var penWidthWorld: Float = 6.0f
+    var penWidthWorld: Float = 8.0f
     var wetness: Float = 0.70f
     var eraserWidthWorld: Float = 36.0f
 
@@ -117,7 +116,6 @@ class InkCanvasView(context: Context) : View(context) {
         }
 
     var topViewportInsetPx: Float = 0f
-
     var onZoomChanged: ((Float) -> Unit)? = null
     var onPageChanged: ((Int, Int) -> Unit)? = null
     var onUndoStateChanged: ((Boolean) -> Unit)? = null
@@ -130,47 +128,28 @@ class InkCanvasView(context: Context) : View(context) {
     private var lastPinchMidX = 0f
     private var lastPinchMidY = 0f
 
-    // Crop state
+    // Crop overlay
     private val cropRect = RectF()
     private var cropInitialized = false
     private var cropDragMode = CropDragMode.NONE
     private var cropAnchorX = 0f
     private var cropAnchorY = 0f
     private var cropStartRect = RectF()
-
-    private val dimPaint = Paint().apply {
-        color = Color.argb(120, 15, 23, 42)
-        style = Paint.Style.FILL
-    }
-    private val cropBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#38BDF8")
-        style = Paint.Style.STROKE
-        strokeWidth = dpF(2f)
-    }
-    private val cropOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        style = Paint.Style.STROKE
-        strokeWidth = dpF(1f)
-    }
-    private val cropHandlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        style = Paint.Style.FILL
-    }
-    private val cropHandleRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#0B4FD6")
-        style = Paint.Style.STROKE
-        strokeWidth = dpF(2f)
-    }
-    private val cropLabelBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(215, 15, 23, 42)
-        style = Paint.Style.FILL
-    }
-    private val cropLabelTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 11f, resources.displayMetrics)
-        textAlign = Paint.Align.CENTER
-    }
+    private val dimPaint = Paint().apply { color = Color.argb(120, 15, 23, 42); style = Paint.Style.FILL }
+    private val cropBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#38BDF8"); style = Paint.Style.STROKE; strokeWidth = dpF(2f) }
+    private val cropOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = dpF(1f) }
+    private val cropHandlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.FILL }
+    private val cropHandleRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0B4FD6"); style = Paint.Style.STROKE; strokeWidth = dpF(2f) }
+    private val cropLabelBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(215, 15, 23, 42); style = Paint.Style.FILL }
+    private val cropLabelTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 11f, resources.displayMetrics); textAlign = Paint.Align.CENTER }
     private val sizeLabelRect = RectF()
+
+    init {
+        setWillNotDraw(false)
+        isClickable = true
+        isFocusable = true
+        isFocusableInTouchMode = true
+    }
 
     private fun dpF(v: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
@@ -185,14 +164,12 @@ class InkCanvasView(context: Context) : View(context) {
     private fun screenToWorldY(sy: Float): Float = (sy - viewOffsetY) / max(0.05f, viewScale)
 
     override fun onDraw(canvas: Canvas) {
-        // 1. Single full-window continuous sheet (matches floating box size exactly)
         val alpha = (sheetOpacity * 255f).roundToInt().coerceIn(0, 255)
         if (alpha > 0) {
             sheetFillPaint.alpha = alpha
             canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), sheetFillPaint)
         }
 
-        // 2. Render all strokes in world coordinates -> exact proportional scaling on zoom!
         canvas.save()
         canvas.translate(viewOffsetX, viewOffsetY)
         canvas.scale(viewScale, viewScale)
@@ -206,13 +183,12 @@ class InkCanvasView(context: Context) : View(context) {
                 }
             } else {
                 inkPaint.color = s.color
-                inkPaint.strokeWidth = s.widthWorld
+                inkPaint.strokeWidth = max(2f, s.widthWorld)
                 canvas.drawPath(s.path, inkPaint)
             }
         }
         canvas.restore()
 
-        // 3. Crop overlay if active
         if (activeTool == Tool.CROP && !hideCropChrome) {
             drawCropOverlay(canvas)
         }
@@ -220,33 +196,30 @@ class InkCanvasView(context: Context) : View(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (activeTool == Tool.CROP) return handleCropTouch(event)
-
         val x = event.x
         val y = event.y
         if (!x.isFinite() || !y.isFinite()) return true
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
                 if (activeTool == Tool.PAN_ZOOM) {
                     gestureMode = GestureMode.PAN
-                    lastPanX = x
-                    lastPanY = y
+                    lastPanX = x; lastPanY = y
                 } else if (activeTool == Tool.ERASER_STROKE) {
                     gestureMode = GestureMode.DRAW
                     eraseStrokeAt(x, y)
                 } else {
                     gestureMode = GestureMode.DRAW
                     saveUndoSnapshot()
-                    val wx = screenToWorldX(x)
-                    val wy = screenToWorldY(y)
                     val isArea = activeTool == Tool.ERASER_AREA
                     val stroke = Stroke(
                         id = nextId++,
                         isEraser = isArea,
                         color = penColor,
-                        widthWorld = if (isArea) eraserWidthWorld else penWidthWorld
+                        widthWorld = if (isArea) max(12f, eraserWidthWorld) else max(2.5f, penWidthWorld)
                     )
-                    stroke.points.add(wx to wy)
+                    stroke.points.add(screenToWorldX(x) to screenToWorldY(y))
                     stroke.rebuildPath()
                     strokes.add(stroke)
                     activeStroke = stroke
@@ -254,7 +227,6 @@ class InkCanvasView(context: Context) : View(context) {
                 }
                 return true
             }
-
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (event.pointerCount >= 2) {
                     activeStroke = null
@@ -267,7 +239,6 @@ class InkCanvasView(context: Context) : View(context) {
                 }
                 return true
             }
-
             MotionEvent.ACTION_MOVE -> {
                 when (gestureMode) {
                     GestureMode.PINCH -> {
@@ -275,17 +246,14 @@ class InkCanvasView(context: Context) : View(context) {
                             val x0 = event.getX(0); val y0 = event.getY(0)
                             val x1 = event.getX(1); val y1 = event.getY(1)
                             val span = max(1f, hypot(x1 - x0, y1 - y0))
-                            val midX = (x0 + x1) * 0.5f
-                            val midY = (y0 + y1) * 0.5f
+                            val midX = (x0 + x1) * 0.5f; val midY = (y0 + y1) * 0.5f
                             val ratio = (span / max(1f, lastPinchSpan)).coerceIn(0.75f, 1.35f)
                             val newScale = (viewScale * ratio).coerceIn(MIN_ZOOM, MAX_ZOOM)
                             val actualRatio = newScale / max(0.05f, viewScale)
                             viewOffsetX = midX - (lastPinchMidX - viewOffsetX) * actualRatio
                             viewOffsetY = midY - (lastPinchMidY - viewOffsetY) * actualRatio
                             viewScale = newScale
-                            lastPinchSpan = span
-                            lastPinchMidX = midX
-                            lastPinchMidY = midY
+                            lastPinchSpan = span; lastPinchMidX = midX; lastPinchMidY = midY
                             onZoomChanged?.invoke(viewScale)
                             invalidate()
                         }
@@ -293,8 +261,7 @@ class InkCanvasView(context: Context) : View(context) {
                     GestureMode.PAN -> {
                         viewOffsetX += (x - lastPanX)
                         viewOffsetY += (y - lastPanY)
-                        lastPanX = x
-                        lastPanY = y
+                        lastPanX = x; lastPanY = y
                         invalidate()
                     }
                     GestureMode.DRAW -> {
@@ -303,9 +270,7 @@ class InkCanvasView(context: Context) : View(context) {
                         } else {
                             val s = activeStroke ?: return true
                             for (h in 0 until event.historySize) {
-                                val hx = screenToWorldX(event.getHistoricalX(h))
-                                val hy = screenToWorldY(event.getHistoricalY(h))
-                                s.points.add(hx to hy)
+                                s.points.add(screenToWorldX(event.getHistoricalX(h)) to screenToWorldY(event.getHistoricalY(h)))
                             }
                             s.points.add(screenToWorldX(x) to screenToWorldY(y))
                             s.rebuildPath()
@@ -316,12 +281,10 @@ class InkCanvasView(context: Context) : View(context) {
                 }
                 return true
             }
-
             MotionEvent.ACTION_POINTER_UP -> {
                 if (gestureMode == GestureMode.PINCH) gestureMode = GestureMode.WAIT_UP
                 return true
             }
-
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 activeStroke = null
                 gestureMode = GestureMode.NONE
@@ -333,11 +296,9 @@ class InkCanvasView(context: Context) : View(context) {
     }
 
     private fun eraseStrokeAt(sx: Float, sy: Float) {
-        val wx = screenToWorldX(sx)
-        val wy = screenToWorldY(sy)
-        val hitR = max(eraserWidthWorld * 0.6f, 12f / max(0.2f, viewScale))
+        val wx = screenToWorldX(sx); val wy = screenToWorldY(sy)
+        val hitR = max(eraserWidthWorld * 0.6f, 14f / max(0.2f, viewScale))
         val hitRSq = hitR * hitR
-
         val idx = strokes.indexOfLast { s ->
             !s.isEraser && s.points.any { (px, py) ->
                 val dx = px - wx; val dy = py - wy
@@ -351,7 +312,6 @@ class InkCanvasView(context: Context) : View(context) {
         }
     }
 
-    // ---- Crop Helpers ----
     private fun drawCropOverlay(canvas: Canvas) {
         ensureCropRectValid()
         val w = width.toFloat(); val h = height.toFloat()
@@ -361,20 +321,19 @@ class InkCanvasView(context: Context) : View(context) {
         canvas.drawRect(cropRect.right, cropRect.top, w, cropRect.bottom, dimPaint)
         canvas.drawRect(cropRect, cropBorderPaint)
         canvas.drawRect(cropRect, cropOuterPaint)
-        val handleR = dpF(7f)
+        val r = dpF(7f)
         for ((cx, cy) in arrayOf(
             cropRect.left to cropRect.top, cropRect.right to cropRect.top,
             cropRect.left to cropRect.bottom, cropRect.right to cropRect.bottom
         )) {
-            canvas.drawCircle(cx, cy, handleR, cropHandlePaint)
-            canvas.drawCircle(cx, cy, handleR, cropHandleRingPaint)
+            canvas.drawCircle(cx, cy, r, cropHandlePaint)
+            canvas.drawCircle(cx, cy, r, cropHandleRingPaint)
         }
         val label = "${cropRect.width().toInt()} × ${cropRect.height().toInt()} px"
         val tw = cropLabelTextPaint.measureText(label)
         val pillW = tw + dpF(16f); val pillH = dpF(22f)
         val cx = cropRect.centerX().coerceIn(pillW * 0.5f + dpF(6f), max(pillW * 0.5f + dpF(6f), w - pillW * 0.5f - dpF(6f)))
-        val topY = if (cropRect.bottom + pillH + dpF(8f) <= h) cropRect.bottom + dpF(6f)
-            else max(dpF(6f), cropRect.top - pillH - dpF(6f))
+        val topY = if (cropRect.bottom + pillH + dpF(8f) <= h) cropRect.bottom + dpF(6f) else max(dpF(6f), cropRect.top - pillH - dpF(6f))
         sizeLabelRect.set(cx - pillW * 0.5f, topY, cx + pillW * 0.5f, topY + pillH)
         canvas.drawRoundRect(sizeLabelRect, dpF(11f), dpF(11f), cropLabelBgPaint)
         val fm = cropLabelTextPaint.fontMetrics
@@ -384,10 +343,7 @@ class InkCanvasView(context: Context) : View(context) {
     private fun ensureCropRectValid() {
         val w = width.toFloat(); val h = height.toFloat()
         if (w <= 40f || h <= 40f) return
-        if (!cropInitialized) {
-            cropRect.set(w * 0.1f, h * 0.18f, w * 0.9f, h * 0.8f)
-            cropInitialized = true
-        }
+        if (!cropInitialized) { cropRect.set(w * 0.1f, h * 0.18f, w * 0.9f, h * 0.8f); cropInitialized = true }
         clampCropRect()
     }
 
@@ -403,12 +359,9 @@ class InkCanvasView(context: Context) : View(context) {
 
     fun getCropRectOnScreen(): Rect {
         ensureCropRectValid()
-        val loc = IntArray(2)
-        getLocationOnScreen(loc)
-        val l = (loc[0] + cropRect.left).roundToInt()
-        val t = (loc[1] + cropRect.top).roundToInt()
-        val r = (loc[0] + cropRect.right).roundToInt()
-        val b = (loc[1] + cropRect.bottom).roundToInt()
+        val loc = IntArray(2); getLocationOnScreen(loc)
+        val l = (loc[0] + cropRect.left).roundToInt(); val t = (loc[1] + cropRect.top).roundToInt()
+        val r = (loc[0] + cropRect.right).roundToInt(); val b = (loc[1] + cropRect.bottom).roundToInt()
         return Rect(l, t, max(l + 4, r), max(t + 4, b))
     }
 
@@ -439,12 +392,7 @@ class InkCanvasView(context: Context) : View(context) {
                 when (cropDragMode) {
                     CropDragMode.MOVE -> {
                         val bw = cropStartRect.width(); val bh = cropStartRect.height()
-                        cropRect.set(
-                            (cropStartRect.left + dx).coerceIn(0f, w - bw),
-                            (cropStartRect.top + dy).coerceIn(0f, h - bh),
-                            (cropStartRect.left + dx).coerceIn(0f, w - bw) + bw,
-                            (cropStartRect.top + dy).coerceIn(0f, h - bh) + bh
-                        )
+                        cropRect.set((cropStartRect.left + dx).coerceIn(0f, w - bw), (cropStartRect.top + dy).coerceIn(0f, h - bh), (cropStartRect.left + dx).coerceIn(0f, w - bw) + bw, (cropStartRect.top + dy).coerceIn(0f, h - bh) + bh)
                     }
                     CropDragMode.NEW_BOX -> cropRect.set(min(cropAnchorX, x).coerceIn(0f, w), min(cropAnchorY, y).coerceIn(0f, h), max(cropAnchorX, x).coerceIn(0f, w), max(cropAnchorY, y).coerceIn(0f, h))
                     CropDragMode.CORNER_TL -> { cropRect.left = (cropStartRect.left + dx).coerceIn(0f, cropRect.right - minSize); cropRect.top = (cropStartRect.top + dy).coerceIn(0f, cropRect.bottom - minSize) }
@@ -464,7 +412,6 @@ class InkCanvasView(context: Context) : View(context) {
         return true
     }
 
-    // ---- Public API compatibility ----
     fun configureInitialPages(count: Int) { onPageChanged?.invoke(1, 1) }
     fun getPageCount(): Int = 1
     fun getCurrentPageIndex(): Int = 0
@@ -475,24 +422,16 @@ class InkCanvasView(context: Context) : View(context) {
     fun undo(): Boolean {
         if (undoStack.isEmpty()) return false
         val prev = undoStack.removeAt(undoStack.lastIndex)
-        strokes.clear()
-        strokes.addAll(prev)
+        strokes.clear(); strokes.addAll(prev)
         onUndoStateChanged?.invoke(undoStack.isNotEmpty())
-        invalidate()
-        return true
+        invalidate(); return true
     }
     fun clearAll() {
         if (strokes.isEmpty()) return
-        saveUndoSnapshot()
-        strokes.clear()
-        invalidate()
+        saveUndoSnapshot(); strokes.clear(); invalidate()
     }
     fun fitToContent() = resetView()
-    fun resetView() {
-        viewScale = 1f; viewOffsetX = 0f; viewOffsetY = 0f
-        onZoomChanged?.invoke(1f)
-        invalidate()
-    }
+    fun resetView() { viewScale = 1f; viewOffsetX = 0f; viewOffsetY = 0f; onZoomChanged?.invoke(1f); invalidate() }
     fun syncRenderAll() = invalidate()
     fun release() { strokes.clear(); undoStack.clear() }
 }
