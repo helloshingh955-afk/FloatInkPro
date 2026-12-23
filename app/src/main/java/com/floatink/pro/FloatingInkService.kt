@@ -131,7 +131,9 @@ class FloatingInkService : Service() {
     private lateinit var miniParams: WindowManager.LayoutParams
 
     // Combined Hide UI + Tala (Lock) Bubble (own window so it always receives touch!)
-    private lateinit var uiBubble: TextView
+    private lateinit var uiBubble: LinearLayout
+    private lateinit var uiBubbleLockBtn: TextView
+    private lateinit var uiBubbleHideBtn: TextView
     private lateinit var uiBubbleParams: WindowManager.LayoutParams
     private var isUiBubbleAdded = false
     private var hideHintShown = false
@@ -1890,23 +1892,50 @@ class FloatingInkService : Service() {
     private fun buildCombinedUiBubble() {
         val sizePx = dp(34f)
         uiBubbleParams = WindowManager.LayoutParams(
-            sizePx,
+            WindowManager.LayoutParams.WRAP_CONTENT,
             sizePx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (screenW - sizePx - dp(10f)).coerceAtLeast(0)
+            x = (screenW - dp(78f)).coerceAtLeast(0)
             y = dp(76f)
         }
         clampUiBubblePosition()
 
-        uiBubble = TextView(this).apply {
+        uiBubbleHideBtn = TextView(this).apply {
+            text = "👁"
             gravity = Gravity.CENTER
             includeFontPadding = false
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            layoutParams = LinearLayout.LayoutParams(dp(32f), dp(32f)).apply {
+                marginEnd = dp(4f)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#E60F172A"))
+                setStroke(dp(1.4f), Color.parseColor("#38BDF8"))
+            }
+            setOnClickListener {
+                val nowHidden = !inkView.hideAnnotations
+                inkView.hideAnnotations = nowHidden
+                updateUiBubbleVisual()
+            }
+        }
+        uiBubbleLockBtn = TextView(this).apply {
+            text = "🔓"
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            layoutParams = LinearLayout.LayoutParams(dp(32f), dp(32f))
+        }
+        uiBubble = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             elevation = dp(6f).toFloat()
+            addView(uiBubbleHideBtn)
+            addView(uiBubbleLockBtn)
         }
         updateUiBubbleVisual()
 
@@ -1926,7 +1955,7 @@ class FloatingInkService : Service() {
             }
         }
 
-        uiBubble.setOnTouchListener { _, ev ->
+        uiBubbleLockBtn.setOnTouchListener { _, ev ->
             try {
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
@@ -1977,23 +2006,31 @@ class FloatingInkService : Service() {
     }
 
     private fun updateUiBubbleVisual() {
-        if (!::uiBubble.isInitialized) return
+        if (!::uiBubbleLockBtn.isInitialized) return
         if (isTouchLocked) {
-            uiBubble.text = "🔒"
-            uiBubble.alpha = 0.92f
-            uiBubble.background = GradientDrawable().apply {
+            uiBubbleLockBtn.text = "🔒"
+            uiBubbleLockBtn.alpha = 0.95f
+            uiBubbleLockBtn.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#E60F172A"))
                 setStroke(dp(1.8f), Color.parseColor("#F59E0B"))
             }
         } else {
-            uiBubble.text = "🔓"
-            uiBubble.setTextColor(Color.WHITE)
-            uiBubble.alpha = 0.62f
-            uiBubble.background = GradientDrawable().apply {
+            uiBubbleLockBtn.text = "🔓"
+            uiBubbleLockBtn.alpha = 0.72f
+            uiBubbleLockBtn.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#CC0F172A"))
                 setStroke(dp(1.4f), Color.parseColor("#38BDF8"))
+            }
+        }
+        if (::uiBubbleHideBtn.isInitialized && ::inkView.isInitialized) {
+            val hidden = inkView.hideAnnotations
+            uiBubbleHideBtn.text = if (hidden) "🙈" else "👁"
+            uiBubbleHideBtn.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (hidden) Color.parseColor("#0B4FD6") else Color.parseColor("#E60F172A"))
+                setStroke(dp(1.4f), if (hidden) Color.WHITE else Color.parseColor("#38BDF8"))
             }
         }
     }
