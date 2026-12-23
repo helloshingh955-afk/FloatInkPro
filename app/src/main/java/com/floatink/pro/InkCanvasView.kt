@@ -1,12 +1,10 @@
 package com.floatink.pro
 
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.DashPathEffect
-import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.util.TypedValue
@@ -28,74 +26,81 @@ class InkCanvasView(context: Context) : View(context) {
         EDGE_L, EDGE_R, EDGE_T, EDGE_B
     }
 
+    private data class Stroke(
+        val id: Long,
+        val isEraser: Boolean,
+        val color: Int,
+        val widthWorld: Float,
+        val points: MutableList<Pair<Float, Float>> = mutableListOf(),
+        val path: Path = Path()
+    ) {
+        fun rebuildPath() {
+            path.reset()
+            if (points.isEmpty()) return
+            val (x0, y0) = points[0]
+            path.moveTo(x0, y0)
+            if (points.size == 1) {
+                path.lineTo(x0 + 0.1f, y0 + 0.1f)
+                return
+            }
+            for (i in 1 until points.size) {
+                val (px, py) = points[i - 1]
+                val (cx, cy) = points[i]
+                val mx = (px + cx) * 0.5f
+                val my = (py + cy) * 0.5f
+                path.quadTo(px, py, mx, my)
+            }
+            val (lx, ly) = points.last()
+            path.lineTo(lx, ly)
+        }
+    }
+
     companion object {
-        const val PAGE_W = 1000f
-        const val PAGE_H = 1414.21356f
-        const val PAGE_GAP = 0f
         const val DEFAULT_PAGES = 1
-        const val MIN_ZOOM = 0.25f
+        const val MIN_ZOOM = 0.20f
         const val MAX_ZOOM = 10.0f
     }
 
-    @Volatile
-    private var nativePtr: Long = if (InkNative.isLoaded) InkNative.nativeCreate() else 0L
-    private var inkBitmap: Bitmap? = null
-    private var initialViewportApplied = false
+    private val strokes = mutableListOf<Stroke>()
+    private val undoStack = mutableListOf<List<Stroke>>()
+    private var activeStroke: Stroke? = null
+    private var nextId = 1L
 
-    private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
     private val sheetFillPaint = Paint().apply {
         color = Color.WHITE
         style = Paint.Style.FILL
     }
-    private val sheetBorderPaint = Paint().apply {
-        color = Color.argb(140, 100, 116, 139)
+    private val erasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = dpF(1.3f)
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.WHITE
     }
-    private val sheetGhostBorderPaint = Paint().apply {
-        color = Color.argb(110, 56, 189, 248)
-        style = Paint.Style.STROKE
-        strokeWidth = dpF(1.2f)
-        pathEffect = DashPathEffect(floatArrayOf(dpF(6f), dpF(5f)), 0f)
-    }
-    private val sheetShadowPaint = Paint().apply {
-        color = Color.argb(38, 15, 23, 42)
-        style = Paint.Style.FILL
-    }
-
-    private val drawMatrix = Matrix()
-    private val pageScreenRect = RectF()
-    private val tmpRectF = RectF()
-    private val inkBoundsScratch = FloatArray(4)
 
     private var viewScale = 1f
     private var viewOffsetX = 0f
     private var viewOffsetY = 0f
-    private var renderScale = 1f
-    private var renderOffsetX = 0f
-    private var renderOffsetY = 0f
 
     var activeTool: Tool = Tool.PEN
         set(value) {
-            if (field == Tool.ERASER_STROKE && value != Tool.ERASER_STROKE) {
-                endEraseGestureSafe()
-            }
             field = value
-            if (value == Tool.CROP) {
-                syncRenderAll()
-                ensureCropRectValid()
-            }
+            if (value == Tool.CROP) ensureCropRectValid()
             invalidate()
         }
 
     var penColor: Int = Color.parseColor("#0F172A")
-    var penWidthWorld: Float = 5.0f
+    var penWidthWorld: Float = 6.0f
     var wetness: Float = 0.70f
-    var eraserWidthWorld: Float = 40.0f
+    var eraserWidthWorld: Float = 36.0f
 
     var sheetOpacity: Float = 1.0f
         set(value) {
-            field = safeClamp(value, 0f, 1f)
+            field = value.coerceIn(0f, 1f)
             invalidate()
         }
 
@@ -111,24 +116,21 @@ class InkCanvasView(context: Context) : View(context) {
             invalidate()
         }
 
-    var topViewportInsetPx: Float = dpF(68f)
+    var topViewportInsetPx: Float = 0f
 
     var onZoomChanged: ((Float) -> Unit)? = null
     var onPageChanged: ((Int, Int) -> Unit)? = null
     var onUndoStateChanged: ((Boolean) -> Unit)? = null
     var onFeedback: ((String) -> Unit)? = null
 
-    private var drawingActive = false
-    private var strokeStartTimeMs = 0L
-    private var eraseGestureOpen = false
     private var gestureMode = GestureMode.NONE
     private var lastPanX = 0f
     private var lastPanY = 0f
     private var lastPinchSpan = 1f
     private var lastPinchMidX = 0f
     private var lastPinchMidY = 0f
-    private var didTransform = false
 
+    // Crop state
     private val cropRect = RectF()
     private var cropInitialized = false
     private var cropDragMode = CropDragMode.NONE
@@ -170,176 +172,195 @@ class InkCanvasView(context: Context) : View(context) {
     }
     private val sizeLabelRect = RectF()
 
-    init {
-        configureInitialPages(1)
-    }
-
     private fun dpF(v: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
 
-    private fun safeClamp(v: Float, lo: Float, hi: Float): Float {
-        if (!v.isFinite()) return lo
-        return if (lo >= hi) lo else v.coerceIn(lo, hi)
+    private fun saveUndoSnapshot() {
+        if (undoStack.size >= 40) undoStack.removeAt(0)
+        undoStack.add(strokes.toList())
+        onUndoStateChanged?.invoke(undoStack.isNotEmpty())
     }
 
-    private fun activeBitmap(): Bitmap? {
-        val b = inkBitmap ?: return null
-        return if (b.isRecycled) null else b
-    }
-
-    fun configureInitialPages(count: Int) {
-        val ptr = nativePtr
-        if (ptr != 0L && InkNative.isLoaded) {
-            try {
-                InkNative.nativeConfigureLayout(ptr, PAGE_W, PAGE_H, 0f, 1)
-            } catch (_: Throwable) {}
-        }
-        onPageChanged?.invoke(1, 1)
-        if (initialViewportApplied) {
-            fitSheetWidth()
-        }
-    }
-
-    fun getPageCount(): Int = 1
-    fun getCurrentPageIndex(): Int = 0
-
-    private fun fitSheetWidth() {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 20f || h <= 20f) return
-        val hMargin = dpF(8f)
-        val availW = max(120f, w - hMargin * 2f)
-        viewScale = safeClamp(availW / PAGE_W, MIN_ZOOM, MAX_ZOOM)
-        viewOffsetX = (w - PAGE_W * viewScale) * 0.5f
-        viewOffsetY = topViewportInsetPx
-        onZoomChanged?.invoke(viewScale)
-        syncRenderAll()
-    }
-
-    private fun clampOffsets() {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 16f || h <= 16f) return
-        viewScale = safeClamp(viewScale, MIN_ZOOM, MAX_ZOOM)
-        val scaledW = PAGE_W * viewScale
-        val scaledH = PAGE_H * viewScale
-        val pad = dpF(24f)
-
-        if (scaledW <= w - pad) {
-            viewOffsetX = (w - scaledW) * 0.5f
-        } else {
-            viewOffsetX = safeClamp(viewOffsetX, w - scaledW - pad, pad)
-        }
-        if (scaledH <= h - topViewportInsetPx - pad) {
-            viewOffsetY = topViewportInsetPx
-        } else {
-            viewOffsetY = safeClamp(viewOffsetY, h - scaledH - pad, topViewportInsetPx)
-        }
-    }
-
-    fun canUndo(): Boolean {
-        val ptr = nativePtr
-        if (ptr == 0L || !InkNative.isLoaded) return false
-        return try { InkNative.nativeCanUndo(ptr) } catch (_: Throwable) { false }
-    }
-
-    private fun notifyUndoChanged() {
-        onUndoStateChanged?.invoke(canUndo())
-    }
-
-    private fun endEraseGestureSafe() {
-        if (!eraseGestureOpen) return
-        eraseGestureOpen = false
-        val ptr = nativePtr
-        if (ptr != 0L && InkNative.isLoaded) {
-            try { InkNative.nativeEndEraseGesture(ptr) } catch (_: Throwable) {}
-        }
-        notifyUndoChanged()
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        if (w < 8 || h < 8) return
-        val cur = activeBitmap()
-        if (cur == null || cur.width != w || cur.height != h) {
-            val newBmp = try {
-                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            } catch (_: Throwable) { null }
-            if (newBmp != null) {
-                inkBitmap = newBmp
-                try { cur?.recycle() } catch (_: Throwable) {}
-            }
-        }
-        if (!initialViewportApplied) {
-            initialViewportApplied = true
-            fitSheetWidth()
-        } else {
-            clampOffsets()
-            syncRenderAll()
-        }
-        if (cropInitialized) clampCropRect()
-    }
+    private fun screenToWorldX(sx: Float): Float = (sx - viewOffsetX) / max(0.05f, viewScale)
+    private fun screenToWorldY(sy: Float): Float = (sy - viewOffsetY) / max(0.05f, viewScale)
 
     override fun onDraw(canvas: Canvas) {
-        try {
-            val s = safeClamp(viewScale, MIN_ZOOM, MAX_ZOOM)
-            val fillAlpha = (sheetOpacity * 255f).roundToInt().coerceIn(0, 255)
-            val sh = dpF(3f)
+        // 1. Single full-window continuous sheet (matches floating box size exactly)
+        val alpha = (sheetOpacity * 255f).roundToInt().coerceIn(0, 255)
+        if (alpha > 0) {
+            sheetFillPaint.alpha = alpha
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), sheetFillPaint)
+        }
 
-            val sx0 = viewOffsetX
-            val sx1 = PAGE_W * s + viewOffsetX
-            val sy0 = viewOffsetY
-            val sy1 = PAGE_H * s + viewOffsetY
-            pageScreenRect.set(sx0, sy0, sx1, sy1)
+        // 2. Render all strokes in world coordinates -> exact proportional scaling on zoom!
+        canvas.save()
+        canvas.translate(viewOffsetX, viewOffsetY)
+        canvas.scale(viewScale, viewScale)
 
-            if (fillAlpha > 0) {
-                if (!hideVisualGuides) {
-                    tmpRectF.set(sx0 + sh, sy0 + sh, sx1 + sh, sy1 + sh)
-                    sheetShadowPaint.alpha = (fillAlpha * 38) / 255
-                    canvas.drawRect(tmpRectF, sheetShadowPaint)
+        for (s in strokes) {
+            if (s.isEraser) {
+                if (alpha > 0) {
+                    erasePaint.strokeWidth = s.widthWorld
+                    erasePaint.alpha = alpha
+                    canvas.drawPath(s.path, erasePaint)
                 }
-                sheetFillPaint.alpha = fillAlpha
-                canvas.drawRect(pageScreenRect, sheetFillPaint)
-                if (!hideVisualGuides) {
-                    sheetBorderPaint.alpha = (fillAlpha * 140) / 255
-                    canvas.drawRect(pageScreenRect, sheetBorderPaint)
-                }
-            } else if (!hideVisualGuides) {
-                canvas.drawRect(pageScreenRect, sheetGhostBorderPaint)
+            } else {
+                inkPaint.color = s.color
+                inkPaint.strokeWidth = s.widthWorld
+                canvas.drawPath(s.path, inkPaint)
             }
+        }
+        canvas.restore()
 
-            val bmp = activeBitmap()
-            if (bmp != null) {
-                if (renderScale == viewScale && renderOffsetX == viewOffsetX && renderOffsetY == viewOffsetY) {
-                    canvas.drawBitmap(bmp, 0f, 0f, null)
-                } else {
-                    val safeRender = if (renderScale > 0.01f && renderScale.isFinite()) renderScale else 1f
-                    val ratio = viewScale / safeRender
-                    drawMatrix.reset()
-                    drawMatrix.postTranslate(-renderOffsetX, -renderOffsetY)
-                    drawMatrix.postScale(ratio, ratio)
-                    drawMatrix.postTranslate(viewOffsetX, viewOffsetY)
-                    canvas.drawBitmap(bmp, drawMatrix, bmpPaint)
-                }
-            }
-
-            if (activeTool == Tool.CROP && !hideCropChrome) {
-                drawCropOverlay(canvas)
-            }
-        } catch (_: Throwable) {}
+        // 3. Crop overlay if active
+        if (activeTool == Tool.CROP && !hideCropChrome) {
+            drawCropOverlay(canvas)
+        }
     }
 
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (activeTool == Tool.CROP) return handleCropTouch(event)
+
+        val x = event.x
+        val y = event.y
+        if (!x.isFinite() || !y.isFinite()) return true
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (activeTool == Tool.PAN_ZOOM) {
+                    gestureMode = GestureMode.PAN
+                    lastPanX = x
+                    lastPanY = y
+                } else if (activeTool == Tool.ERASER_STROKE) {
+                    gestureMode = GestureMode.DRAW
+                    eraseStrokeAt(x, y)
+                } else {
+                    gestureMode = GestureMode.DRAW
+                    saveUndoSnapshot()
+                    val wx = screenToWorldX(x)
+                    val wy = screenToWorldY(y)
+                    val isArea = activeTool == Tool.ERASER_AREA
+                    val stroke = Stroke(
+                        id = nextId++,
+                        isEraser = isArea,
+                        color = penColor,
+                        widthWorld = if (isArea) eraserWidthWorld else penWidthWorld
+                    )
+                    stroke.points.add(wx to wy)
+                    stroke.rebuildPath()
+                    strokes.add(stroke)
+                    activeStroke = stroke
+                    invalidate()
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (event.pointerCount >= 2) {
+                    activeStroke = null
+                    gestureMode = GestureMode.PINCH
+                    val x0 = event.getX(0); val y0 = event.getY(0)
+                    val x1 = event.getX(1); val y1 = event.getY(1)
+                    lastPinchSpan = max(1f, hypot(x1 - x0, y1 - y0))
+                    lastPinchMidX = (x0 + x1) * 0.5f
+                    lastPinchMidY = (y0 + y1) * 0.5f
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                when (gestureMode) {
+                    GestureMode.PINCH -> {
+                        if (event.pointerCount >= 2) {
+                            val x0 = event.getX(0); val y0 = event.getY(0)
+                            val x1 = event.getX(1); val y1 = event.getY(1)
+                            val span = max(1f, hypot(x1 - x0, y1 - y0))
+                            val midX = (x0 + x1) * 0.5f
+                            val midY = (y0 + y1) * 0.5f
+                            val ratio = (span / max(1f, lastPinchSpan)).coerceIn(0.75f, 1.35f)
+                            val newScale = (viewScale * ratio).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                            val actualRatio = newScale / max(0.05f, viewScale)
+                            viewOffsetX = midX - (lastPinchMidX - viewOffsetX) * actualRatio
+                            viewOffsetY = midY - (lastPinchMidY - viewOffsetY) * actualRatio
+                            viewScale = newScale
+                            lastPinchSpan = span
+                            lastPinchMidX = midX
+                            lastPinchMidY = midY
+                            onZoomChanged?.invoke(viewScale)
+                            invalidate()
+                        }
+                    }
+                    GestureMode.PAN -> {
+                        viewOffsetX += (x - lastPanX)
+                        viewOffsetY += (y - lastPanY)
+                        lastPanX = x
+                        lastPanY = y
+                        invalidate()
+                    }
+                    GestureMode.DRAW -> {
+                        if (activeTool == Tool.ERASER_STROKE) {
+                            eraseStrokeAt(x, y)
+                        } else {
+                            val s = activeStroke ?: return true
+                            for (h in 0 until event.historySize) {
+                                val hx = screenToWorldX(event.getHistoricalX(h))
+                                val hy = screenToWorldY(event.getHistoricalY(h))
+                                s.points.add(hx to hy)
+                            }
+                            s.points.add(screenToWorldX(x) to screenToWorldY(y))
+                            s.rebuildPath()
+                            invalidate()
+                        }
+                    }
+                    else -> Unit
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (gestureMode == GestureMode.PINCH) gestureMode = GestureMode.WAIT_UP
+                return true
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                activeStroke = null
+                gestureMode = GestureMode.NONE
+                invalidate()
+                return true
+            }
+        }
+        return true
+    }
+
+    private fun eraseStrokeAt(sx: Float, sy: Float) {
+        val wx = screenToWorldX(sx)
+        val wy = screenToWorldY(sy)
+        val hitR = max(eraserWidthWorld * 0.6f, 12f / max(0.2f, viewScale))
+        val hitRSq = hitR * hitR
+
+        val idx = strokes.indexOfLast { s ->
+            !s.isEraser && s.points.any { (px, py) ->
+                val dx = px - wx; val dy = py - wy
+                dx * dx + dy * dy <= hitRSq
+            }
+        }
+        if (idx >= 0) {
+            saveUndoSnapshot()
+            strokes.removeAt(idx)
+            invalidate()
+        }
+    }
+
+    // ---- Crop Helpers ----
     private fun drawCropOverlay(canvas: Canvas) {
         ensureCropRectValid()
-        val w = width.toFloat()
-        val h = height.toFloat()
+        val w = width.toFloat(); val h = height.toFloat()
         canvas.drawRect(0f, 0f, w, cropRect.top, dimPaint)
         canvas.drawRect(0f, cropRect.bottom, w, h, dimPaint)
         canvas.drawRect(0f, cropRect.top, cropRect.left, cropRect.bottom, dimPaint)
         canvas.drawRect(cropRect.right, cropRect.top, w, cropRect.bottom, dimPaint)
         canvas.drawRect(cropRect, cropBorderPaint)
         canvas.drawRect(cropRect, cropOuterPaint)
-
         val handleR = dpF(7f)
         for ((cx, cy) in arrayOf(
             cropRect.left to cropRect.top, cropRect.right to cropRect.top,
@@ -348,12 +369,10 @@ class InkCanvasView(context: Context) : View(context) {
             canvas.drawCircle(cx, cy, handleR, cropHandlePaint)
             canvas.drawCircle(cx, cy, handleR, cropHandleRingPaint)
         }
-
         val label = "${cropRect.width().toInt()} × ${cropRect.height().toInt()} px"
         val tw = cropLabelTextPaint.measureText(label)
-        val pillW = tw + dpF(16f)
-        val pillH = dpF(22f)
-        val cx = safeClamp(cropRect.centerX(), pillW * 0.5f + dpF(6f), w - pillW * 0.5f - dpF(6f))
+        val pillW = tw + dpF(16f); val pillH = dpF(22f)
+        val cx = cropRect.centerX().coerceIn(pillW * 0.5f + dpF(6f), max(pillW * 0.5f + dpF(6f), w - pillW * 0.5f - dpF(6f)))
         val topY = if (cropRect.bottom + pillH + dpF(8f) <= h) cropRect.bottom + dpF(6f)
             else max(dpF(6f), cropRect.top - pillH - dpF(6f))
         sizeLabelRect.set(cx - pillW * 0.5f, topY, cx + pillW * 0.5f, topY + pillH)
@@ -366,7 +385,7 @@ class InkCanvasView(context: Context) : View(context) {
         val w = width.toFloat(); val h = height.toFloat()
         if (w <= 40f || h <= 40f) return
         if (!cropInitialized) {
-            cropRect.set(w * 0.12f, h * 0.22f, w * 0.88f, h * 0.72f)
+            cropRect.set(w * 0.1f, h * 0.18f, w * 0.9f, h * 0.8f)
             cropInitialized = true
         }
         clampCropRect()
@@ -376,10 +395,10 @@ class InkCanvasView(context: Context) : View(context) {
         val w = width.toFloat(); val h = height.toFloat()
         if (w <= 10f || h <= 10f) return
         val minSize = min(dpF(36f), min(w, h) * 0.5f)
-        cropRect.left = safeClamp(cropRect.left, 0f, w - minSize)
-        cropRect.top = safeClamp(cropRect.top, 0f, h - minSize)
-        cropRect.right = safeClamp(cropRect.right, cropRect.left + minSize, w)
-        cropRect.bottom = safeClamp(cropRect.bottom, cropRect.top + minSize, h)
+        cropRect.left = cropRect.left.coerceIn(0f, w - minSize)
+        cropRect.top = cropRect.top.coerceIn(0f, h - minSize)
+        cropRect.right = cropRect.right.coerceIn(cropRect.left + minSize, w)
+        cropRect.bottom = cropRect.bottom.coerceIn(cropRect.top + minSize, h)
     }
 
     fun getCropRectOnScreen(): Rect {
@@ -393,39 +412,25 @@ class InkCanvasView(context: Context) : View(context) {
         return Rect(l, t, max(l + 4, r), max(t + 4, b))
     }
 
-    private fun detectCropDragMode(x: Float, y: Float): CropDragMode {
-        val hit = dpF(26f)
-        val nearL = abs(x - cropRect.left) <= hit
-        val nearR = abs(x - cropRect.right) <= hit
-        val nearT = abs(y - cropRect.top) <= hit
-        val nearB = abs(y - cropRect.bottom) <= hit
-        val withinX = x >= cropRect.left - hit && x <= cropRect.right + hit
-        val withinY = y >= cropRect.top - hit && y <= cropRect.bottom + hit
-        return when {
-            nearL && nearT -> CropDragMode.CORNER_TL
-            nearR && nearT -> CropDragMode.CORNER_TR
-            nearL && nearB -> CropDragMode.CORNER_BL
-            nearR && nearB -> CropDragMode.CORNER_BR
-            nearL && withinY -> CropDragMode.EDGE_L
-            nearR && withinY -> CropDragMode.EDGE_R
-            nearT && withinX -> CropDragMode.EDGE_T
-            nearB && withinX -> CropDragMode.EDGE_B
-            cropRect.contains(x, y) -> CropDragMode.MOVE
-            else -> CropDragMode.NEW_BOX
-        }
-    }
-
     private fun handleCropTouch(event: MotionEvent): Boolean {
         val x = event.x; val y = event.y
-        if (!x.isFinite() || !y.isFinite()) return true
         val w = width.toFloat(); val h = height.toFloat()
         val minSize = min(dpF(36f), min(w, h) * 0.5f)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 ensureCropRectValid()
-                cropDragMode = detectCropDragMode(x, y)
-                cropAnchorX = x; cropAnchorY = y
-                cropStartRect.set(cropRect)
+                val hit = dpF(26f)
+                val nL = abs(x - cropRect.left) <= hit; val nR = abs(x - cropRect.right) <= hit
+                val nT = abs(y - cropRect.top) <= hit; val nB = abs(y - cropRect.bottom) <= hit
+                cropDragMode = when {
+                    nL && nT -> CropDragMode.CORNER_TL; nR && nT -> CropDragMode.CORNER_TR
+                    nL && nB -> CropDragMode.CORNER_BL; nR && nB -> CropDragMode.CORNER_BR
+                    nL -> CropDragMode.EDGE_L; nR -> CropDragMode.EDGE_R
+                    nT -> CropDragMode.EDGE_T; nB -> CropDragMode.EDGE_B
+                    cropRect.contains(x, y) -> CropDragMode.MOVE
+                    else -> CropDragMode.NEW_BOX
+                }
+                cropAnchorX = x; cropAnchorY = y; cropStartRect.set(cropRect)
                 if (cropDragMode == CropDragMode.NEW_BOX) cropRect.set(x, y, x + 2f, y + 2f)
                 invalidate()
             }
@@ -434,280 +439,60 @@ class InkCanvasView(context: Context) : View(context) {
                 when (cropDragMode) {
                     CropDragMode.MOVE -> {
                         val bw = cropStartRect.width(); val bh = cropStartRect.height()
-                        val nl = safeClamp(cropStartRect.left + dx, 0f, w - bw)
-                        val nt = safeClamp(cropStartRect.top + dy, 0f, h - bh)
-                        cropRect.set(nl, nt, nl + bw, nt + bh)
+                        cropRect.set(
+                            (cropStartRect.left + dx).coerceIn(0f, w - bw),
+                            (cropStartRect.top + dy).coerceIn(0f, h - bh),
+                            (cropStartRect.left + dx).coerceIn(0f, w - bw) + bw,
+                            (cropStartRect.top + dy).coerceIn(0f, h - bh) + bh
+                        )
                     }
-                    CropDragMode.NEW_BOX -> {
-                        val l = safeClamp(min(cropAnchorX, x), 0f, w)
-                        val r = safeClamp(max(cropAnchorX, x), 0f, w)
-                        val t = safeClamp(min(cropAnchorY, y), 0f, h)
-                        val b = safeClamp(max(cropAnchorY, y), 0f, h)
-                        cropRect.set(l, t, max(l + 4f, r), max(t + 4f, b))
-                    }
-                    CropDragMode.CORNER_TL -> {
-                        cropRect.left = safeClamp(cropStartRect.left + dx, 0f, cropStartRect.right - minSize)
-                        cropRect.top = safeClamp(cropStartRect.top + dy, 0f, cropStartRect.bottom - minSize)
-                    }
-                    CropDragMode.CORNER_TR -> {
-                        cropRect.right = safeClamp(cropStartRect.right + dx, cropStartRect.left + minSize, w)
-                        cropRect.top = safeClamp(cropStartRect.top + dy, 0f, cropStartRect.bottom - minSize)
-                    }
-                    CropDragMode.CORNER_BL -> {
-                        cropRect.left = safeClamp(cropStartRect.left + dx, 0f, cropStartRect.right - minSize)
-                        cropRect.bottom = safeClamp(cropStartRect.bottom + dy, cropStartRect.top + minSize, h)
-                    }
-                    CropDragMode.CORNER_BR -> {
-                        cropRect.right = safeClamp(cropStartRect.right + dx, cropStartRect.left + minSize, w)
-                        cropRect.bottom = safeClamp(cropStartRect.bottom + dy, cropStartRect.top + minSize, h)
-                    }
-                    CropDragMode.EDGE_L -> cropRect.left = safeClamp(cropStartRect.left + dx, 0f, cropStartRect.right - minSize)
-                    CropDragMode.EDGE_R -> cropRect.right = safeClamp(cropStartRect.right + dx, cropStartRect.left + minSize, w)
-                    CropDragMode.EDGE_T -> cropRect.top = safeClamp(cropStartRect.top + dy, 0f, cropStartRect.bottom - minSize)
-                    CropDragMode.EDGE_B -> cropRect.bottom = safeClamp(cropStartRect.bottom + dy, cropStartRect.top + minSize, h)
+                    CropDragMode.NEW_BOX -> cropRect.set(min(cropAnchorX, x).coerceIn(0f, w), min(cropAnchorY, y).coerceIn(0f, h), max(cropAnchorX, x).coerceIn(0f, w), max(cropAnchorY, y).coerceIn(0f, h))
+                    CropDragMode.CORNER_TL -> { cropRect.left = (cropStartRect.left + dx).coerceIn(0f, cropRect.right - minSize); cropRect.top = (cropStartRect.top + dy).coerceIn(0f, cropRect.bottom - minSize) }
+                    CropDragMode.CORNER_TR -> { cropRect.right = (cropStartRect.right + dx).coerceIn(cropRect.left + minSize, w); cropRect.top = (cropStartRect.top + dy).coerceIn(0f, cropRect.bottom - minSize) }
+                    CropDragMode.CORNER_BL -> { cropRect.left = (cropStartRect.left + dx).coerceIn(0f, cropRect.right - minSize); cropRect.bottom = (cropStartRect.bottom + dy).coerceIn(cropRect.top + minSize, h) }
+                    CropDragMode.CORNER_BR -> { cropRect.right = (cropStartRect.right + dx).coerceIn(cropRect.left + minSize, w); cropRect.bottom = (cropStartRect.bottom + dy).coerceIn(cropRect.top + minSize, h) }
+                    CropDragMode.EDGE_L -> cropRect.left = (cropStartRect.left + dx).coerceIn(0f, cropRect.right - minSize)
+                    CropDragMode.EDGE_R -> cropRect.right = (cropStartRect.right + dx).coerceIn(cropRect.left + minSize, w)
+                    CropDragMode.EDGE_T -> cropRect.top = (cropStartRect.top + dy).coerceIn(0f, cropRect.bottom - minSize)
+                    CropDragMode.EDGE_B -> cropRect.bottom = (cropStartRect.bottom + dy).coerceIn(cropRect.top + minSize, h)
                     CropDragMode.NONE -> Unit
                 }
                 invalidate()
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                clampCropRect()
-                cropDragMode = CropDragMode.NONE
-                invalidate()
-            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { clampCropRect(); cropDragMode = CropDragMode.NONE; invalidate() }
         }
         return true
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        return try {
-            if (activeTool == Tool.CROP) return handleCropTouch(event)
-            val bmp = activeBitmap() ?: return false
-            val ptr = nativePtr
-            if (ptr == 0L || !InkNative.isLoaded) return false
-            val evX = event.x; val evY = event.y
-            if (!evX.isFinite() || !evY.isFinite()) return true
-
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    didTransform = false
-                    if (activeTool == Tool.PAN_ZOOM) {
-                        gestureMode = GestureMode.PAN
-                        lastPanX = evX; lastPanY = evY
-                    } else if (activeTool == Tool.ERASER_STROKE) {
-                        if (renderScale != viewScale || renderOffsetX != viewOffsetX || renderOffsetY != viewOffsetY) {
-                            syncRenderAll()
-                        }
-                        gestureMode = GestureMode.DRAW
-                        drawingActive = false
-                        InkNative.nativeBeginEraseGesture(ptr)
-                        eraseGestureOpen = true
-                        if (InkNative.nativeEraseStrokeAt(ptr, bmp, evX, evY, eraserWidthWorld, viewScale, viewOffsetX, viewOffsetY)) {
-                            invalidate()
-                        }
-                    } else {
-                        if (renderScale != viewScale || renderOffsetX != viewOffsetX || renderOffsetY != viewOffsetY) {
-                            syncRenderAll()
-                        }
-                        val isAreaEraser = activeTool == Tool.ERASER_AREA
-                        val started = InkNative.nativeBeginStroke(
-                            ptr, bmp,
-                            if (isAreaEraser) 1 else 0,
-                            penColor, evX, evY, event.eventTime,
-                            if (isAreaEraser) eraserWidthWorld else penWidthWorld,
-                            wetness, viewScale, viewOffsetX, viewOffsetY
-                        )
-                        if (started) {
-                            gestureMode = GestureMode.DRAW
-                            drawingActive = true
-                            strokeStartTimeMs = event.eventTime
-                            invalidate()
-                        } else {
-                            gestureMode = GestureMode.WAIT_UP
-                            drawingActive = false
-                        }
-                    }
-                    true
-                }
-                MotionEvent.ACTION_POINTER_DOWN -> {
-                    if (event.pointerCount >= 2) {
-                        if (drawingActive) {
-                            val elapsed = event.eventTime - strokeStartTimeMs
-                            if (elapsed < 180L) InkNative.nativeCancelStroke(ptr, bmp, viewScale, viewOffsetX, viewOffsetY)
-                            else InkNative.nativeEndStroke(ptr, bmp, viewScale, viewOffsetX, viewOffsetY)
-                            drawingActive = false
-                            notifyUndoChanged()
-                            invalidate()
-                        }
-                        endEraseGestureSafe()
-                        gestureMode = GestureMode.PINCH
-                        val x0 = event.getX(0); val y0 = event.getY(0)
-                        val x1 = event.getX(1); val y1 = event.getY(1)
-                        lastPinchSpan = max(1f, hypot(x1 - x0, y1 - y0))
-                        lastPinchMidX = (x0 + x1) * 0.5f
-                        lastPinchMidY = (y0 + y1) * 0.5f
-                    }
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    when (gestureMode) {
-                        GestureMode.PINCH -> {
-                            if (event.pointerCount >= 2) {
-                                val x0 = event.getX(0); val y0 = event.getY(0)
-                                val x1 = event.getX(1); val y1 = event.getY(1)
-                                val span = max(1f, hypot(x1 - x0, y1 - y0))
-                                val midX = (x0 + x1) * 0.5f; val midY = (y0 + y1) * 0.5f
-                                if (span.isFinite() && midX.isFinite() && midY.isFinite()) {
-                                    val rawRatio = safeClamp(span / max(1f, lastPinchSpan), 0.72f, 1.40f)
-                                    val newScale = safeClamp(viewScale * rawRatio, MIN_ZOOM, MAX_ZOOM)
-                                    val actualRatio = newScale / max(0.05f, viewScale)
-                                    viewOffsetX = midX - (lastPinchMidX - viewOffsetX) * actualRatio
-                                    viewOffsetY = midY - (lastPinchMidY - viewOffsetY) * actualRatio
-                                    viewScale = newScale
-                                    clampOffsets()
-                                    lastPinchSpan = span; lastPinchMidX = midX; lastPinchMidY = midY
-                                    didTransform = true
-                                    onZoomChanged?.invoke(viewScale)
-                                    invalidate()
-                                }
-                            }
-                        }
-                        GestureMode.PAN -> {
-                            viewOffsetX += (evX - lastPanX)
-                            viewOffsetY += (evY - lastPanY)
-                            lastPanX = evX; lastPanY = evY
-                            clampOffsets()
-                            didTransform = true
-                            invalidate()
-                        }
-                        GestureMode.DRAW -> {
-                            if (activeTool == Tool.ERASER_STROKE) {
-                                var erased = false
-                                for (h in 0 until event.historySize) {
-                                    val hx = event.getHistoricalX(h); val hy = event.getHistoricalY(h)
-                                    if (hx.isFinite() && hy.isFinite() &&
-                                        InkNative.nativeEraseStrokeAt(ptr, bmp, hx, hy, eraserWidthWorld, viewScale, viewOffsetX, viewOffsetY)
-                                    ) erased = true
-                                }
-                                if (InkNative.nativeEraseStrokeAt(ptr, bmp, evX, evY, eraserWidthWorld, viewScale, viewOffsetX, viewOffsetY)) erased = true
-                                if (erased) invalidate()
-                            } else if (drawingActive) {
-                                val isAreaEraser = activeTool == Tool.ERASER_AREA
-                                val widthVal = if (isAreaEraser) eraserWidthWorld else penWidthWorld
-                                for (h in 0 until event.historySize) {
-                                    val hx = event.getHistoricalX(h); val hy = event.getHistoricalY(h)
-                                    if (hx.isFinite() && hy.isFinite()) {
-                                        InkNative.nativeMoveStroke(ptr, bmp, hx, hy, event.getHistoricalEventTime(h), widthVal, wetness, viewScale, viewOffsetX, viewOffsetY)
-                                    }
-                                }
-                                InkNative.nativeMoveStroke(ptr, bmp, evX, evY, event.eventTime, widthVal, wetness, viewScale, viewOffsetX, viewOffsetY)
-                                invalidate()
-                            }
-                        }
-                        else -> Unit
-                    }
-                    true
-                }
-                MotionEvent.ACTION_POINTER_UP -> {
-                    if (gestureMode == GestureMode.PINCH) gestureMode = GestureMode.WAIT_UP
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (drawingActive) {
-                        InkNative.nativeEndStroke(ptr, bmp, viewScale, viewOffsetX, viewOffsetY)
-                        drawingActive = false
-                        notifyUndoChanged()
-                        invalidate()
-                    }
-                    endEraseGestureSafe()
-                    if (didTransform) {
-                        clampOffsets()
-                        syncRenderAll()
-                        didTransform = false
-                    }
-                    gestureMode = GestureMode.NONE
-                    true
-                }
-                else -> super.onTouchEvent(event)
-            }
-        } catch (_: Throwable) {
-            drawingActive = false
-            endEraseGestureSafe()
-            gestureMode = GestureMode.NONE
-            true
-        }
-    }
-
-    fun addPageAfterCurrent(): Boolean {
-        onFeedback?.invoke("Single A4 sheet mode active")
-        return false
-    }
-
-    fun deleteCurrentPage(): Boolean {
-        onFeedback?.invoke("Single A4 sheet mode active")
-        return false
-    }
-
-    fun clearCurrentPage(): Boolean {
-        clearAll()
-        return true
-    }
-
-    fun clearAll() {
-        val bmp = activeBitmap() ?: return
-        val ptr = nativePtr
-        if (ptr == 0L || !InkNative.isLoaded) return
-        try {
-            endEraseGestureSafe()
-            InkNative.nativeClearAll(ptr, bmp)
-            renderScale = viewScale; renderOffsetX = viewOffsetX; renderOffsetY = viewOffsetY
-            notifyUndoChanged()
-            invalidate()
-        } catch (_: Throwable) {}
-    }
-
+    // ---- Public API compatibility ----
+    fun configureInitialPages(count: Int) { onPageChanged?.invoke(1, 1) }
+    fun getPageCount(): Int = 1
+    fun getCurrentPageIndex(): Int = 0
+    fun addPageAfterCurrent(): Boolean = false
+    fun deleteCurrentPage(): Boolean = false
+    fun clearCurrentPage(): Boolean { clearAll(); return true }
+    fun canUndo(): Boolean = undoStack.isNotEmpty()
     fun undo(): Boolean {
-        val bmp = activeBitmap() ?: return false
-        val ptr = nativePtr
-        if (ptr == 0L || !InkNative.isLoaded) return false
-        return try {
-            endEraseGestureSafe()
-            val ok = InkNative.nativeUndo(ptr, bmp, viewScale, viewOffsetX, viewOffsetY)
-            if (ok) {
-                clampOffsets()
-                syncRenderAll()
-            }
-            notifyUndoChanged()
-            ok
-        } catch (_: Throwable) { false }
+        if (undoStack.isEmpty()) return false
+        val prev = undoStack.removeAt(undoStack.lastIndex)
+        strokes.clear()
+        strokes.addAll(prev)
+        onUndoStateChanged?.invoke(undoStack.isNotEmpty())
+        invalidate()
+        return true
     }
-
-    fun fitToContent() {
-        fitSheetWidth()
+    fun clearAll() {
+        if (strokes.isEmpty()) return
+        saveUndoSnapshot()
+        strokes.clear()
+        invalidate()
     }
-
+    fun fitToContent() = resetView()
     fun resetView() {
-        fitSheetWidth()
+        viewScale = 1f; viewOffsetX = 0f; viewOffsetY = 0f
+        onZoomChanged?.invoke(1f)
+        invalidate()
     }
-
-    fun syncRenderAll() {
-        val bmp = activeBitmap() ?: return
-        val ptr = nativePtr
-        if (ptr == 0L || !InkNative.isLoaded) return
-        try {
-            renderScale = viewScale; renderOffsetX = viewOffsetX; renderOffsetY = viewOffsetY
-            InkNative.nativeRenderAll(ptr, bmp, renderScale, renderOffsetX, renderOffsetY)
-            invalidate()
-        } catch (_: Throwable) {}
-    }
-
-    fun release() {
-        val ptr = nativePtr
-        nativePtr = 0L
-        if (ptr != 0L && InkNative.isLoaded) {
-            try { InkNative.nativeDestroy(ptr) } catch (_: Throwable) {}
-        }
-        val b = inkBitmap
-        inkBitmap = null
-        try { if (b != null && !b.isRecycled) b.recycle() } catch (_: Throwable) {}
-    }
+    fun syncRenderAll() = invalidate()
+    fun release() { strokes.clear(); undoStack.clear() }
 }

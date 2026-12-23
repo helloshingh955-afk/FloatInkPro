@@ -597,7 +597,7 @@ class FloatingInkService : Service() {
 
         // Toggle-only Resize Chrome (default GONE -> zero accidental resizes!)
         buildResizeChrome()
-        setResizeChromeVisible(false)
+        setResizeChromeVisible(true)
 
         // Main draggable horizontal pill toolbar
         barContainer = LinearLayout(this).apply {
@@ -807,6 +807,30 @@ class FloatingInkService : Service() {
             rightMargin = dp(6f)
         }
         expandedRoot.addView(barContainer, barLayoutParams)
+
+        // Exact red-circle position: 🔒 Lock button right under ✕
+        val cornerLockBtn = TextView(this).apply {
+            text = "🔒"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#E60F172A"))
+                setStroke(max(1, dp(1.4f)), Color.parseColor("#38BDF8"))
+            }
+            elevation = dp(8f).toFloat()
+            setOnClickListener {
+                hideAllSubBars()
+                setTouchLock(true)
+            }
+        }
+        expandedRoot.addView(
+            cornerLockBtn,
+            FrameLayout.LayoutParams(dp(34f), dp(34f), Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(70f)
+                rightMargin = dp(8f)
+            }
+        )
 
         refreshToolbarState()
     }
@@ -2021,7 +2045,7 @@ class FloatingInkService : Service() {
                 expandedRoot.background = null
                 wm.updateViewLayout(expandedRoot, expandedParams)
                 barContainer.visibility = View.GONE
-                setResizeChromeVisible(false)
+                setResizeChromeVisible(true)
                 inkView.hideVisualGuides = true
                 showToast("Tala ON — neeche ki app chalayein (Hold 🔒 to unlock)")
             } else {
@@ -2035,7 +2059,7 @@ class FloatingInkService : Service() {
                 isUiHidden = false
                 inkView.hideVisualGuides = false
                 barContainer.visibility = View.VISIBLE
-                setResizeChromeVisible(false)
+                setResizeChromeVisible(true)
                 refreshToolbarState()
             }
             syncUiBubbleVisibility()
@@ -2669,7 +2693,7 @@ class FloatingInkService : Service() {
 
         // Keep inkView VISIBLE so annotations + transparent sheet appear inside the screenshot!
         barContainer.visibility = View.INVISIBLE
-        setResizeChromeVisible(false)
+        setResizeChromeVisible(true)
         inkView.hideCropChrome = true
         inkView.hideVisualGuides = true
         if (isUiBubbleAdded) {
