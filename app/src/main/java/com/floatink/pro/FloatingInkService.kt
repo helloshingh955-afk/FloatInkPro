@@ -739,7 +739,7 @@ class FloatingInkService : Service() {
                 toggleGoogleTab()
             }
         }
-        mainPill.addView(btnGoogle)
+        // Google button removed
 
         // Main-bar Lock (🔒) — tap to pass touches straight to background app
         val btnLockMain = makeSmallBtn("🔒", Color.parseColor("#0F172A"), Color.WHITE, padHDp = 4f, textSp = 11f).apply {
@@ -751,7 +751,7 @@ class FloatingInkService : Service() {
                 setTouchLock(true)
             }
         }
-        mainPill.addView(btnLockMain)
+        // Single Lock button lives beside Hide
 
         // More Menu (⋯)
         btnMore = makeSmallBtn("⋯", padHDp = 5f, textSp = 12f).apply {
@@ -810,6 +810,43 @@ class FloatingInkService : Service() {
             rightMargin = dp(6f)
         }
         expandedRoot.addView(barContainer, barLayoutParams)
+
+        // Single clean side-by-side [Hide] [🔒] floating chip (top-right, no duplicate lock!)
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val btnHideAnno = makeSmallBtn("Hide", Color.parseColor("#E60F172A"), Color.WHITE, padHDp = 7f, textSp = 10.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28f)).apply {
+                marginEnd = dp(5f)
+            }
+            setOnClickListener {
+                val nowHidden = !inkView.hideAnnotations
+                inkView.hideAnnotations = nowHidden
+                text = if (nowHidden) "Show" else "Hide"
+                background = roundedBg(if (nowHidden) Color.parseColor("#0B4FD6") else Color.parseColor("#E60F172A"), 10f)
+            }
+        }
+        val btnSingleLock = makeSmallBtn("🔒", Color.parseColor("#E60F172A"), Color.WHITE, padHDp = 6f, textSp = 12f).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(30f), dp(28f))
+            setOnClickListener {
+                hideAllSubBars()
+                setTouchLock(!isTouchLocked)
+            }
+        }
+        quickRow.addView(btnHideAnno)
+        quickRow.addView(btnSingleLock)
+        expandedRoot.addView(
+            quickRow,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(70f)
+                rightMargin = dp(8f)
+            }
+        )
 
         // Exact red-circle position: 🔒 Lock button right under ✕
         val cornerLockBtn = TextView(this).apply {

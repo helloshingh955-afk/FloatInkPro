@@ -29,39 +29,22 @@ class InkCanvasView(context: Context) : View(context) {
         EDGE_L, EDGE_R, EDGE_T, EDGE_B
     }
 
+    private data class InkSample(
+        val x: Float,
+        val y: Float,
+        val r: Float // world radius (varies with speed like a real PDF/fountain pen!)
+    )
+
     private data class Stroke(
         val id: Long,
         val isEraser: Boolean,
         val color: Int,
-        val widthWorld: Float,
+        val baseWidthWorld: Float,
         val wetness: Float,
-        val points: MutableList<Pair<Float, Float>> = mutableListOf(),
+        val samples: MutableList<InkSample> = mutableListOf(),
         val path: Path = Path(),
         var straightened: Boolean = false
-    ) {
-        fun rebuildPath() {
-            path.reset()
-            if (points.isEmpty()) return
-            val (x0, y0) = points[0]
-            path.moveTo(x0, y0)
-            if (points.size == 1) {
-                path.lineTo(x0 + 0.4f, y0 + 0.4f)
-                return
-            }
-            if (straightened && points.size >= 2) {
-                val (lx, ly) = points.last()
-                path.lineTo(lx, ly)
-                return
-            }
-            for (i in 1 until points.size) {
-                val (px, py) = points[i - 1]
-                val (cx, cy) = points[i]
-                path.quadTo(px, py, (px + cx) * 0.5f, (py + cy) * 0.5f)
-            }
-            val (lx, ly) = points.last()
-            path.lineTo(lx, ly)
-        }
-    }
+    )
 
     companion object {
         const val DEFAULT_PAGES = 1
@@ -74,44 +57,46 @@ class InkCanvasView(context: Context) : View(context) {
     private var activeStroke: Stroke? = null
     private var activeStrokeStartMs = 0L
     private var activeStrokeMovedPx = 0f
-    private var activeStrokeDownX = 0f
-    private var activeStrokeDownY = 0f
-    private var lastMoveRawX = 0f
-    private var lastMoveRawY = 0f
+    private var lastSmoothX = 0f
+    private var lastSmoothY = 0f
+    private var lastSmoothR = 0f
+    private var lastSampleTimeMs = 0L
     private var nextId = 1L
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val straightenRunnable = Runnable {
         val s = activeStroke ?: return@Runnable
-        if (!s.isEraser && !s.straightened && s.points.size >= 4 && activeStrokeMovedPx > dpF(16f)) {
-            val first = s.points.first()
-            var last = s.points.last()
-            // Snap almost-horizontal or almost-vertical lines cleanly
-            val dx = last.first - first.first
-            val dy = last.second - first.second
+        if (!s.isEraser && !s.straightened && s.samples.size >= 4 && activeStrokeMovedPx > dpF(18f)) {
+            val first = s.samples.first()
+            var last = s.samples.last()
+            val dx = last.x - first.x
+            val dy = last.y - first.y
             if (abs(dy) < abs(dx) * 0.14f) {
-                last = last.first to first.second
+                last = InkSample(last.x, first.y, last.r)
             } else if (abs(dx) < abs(dy) * 0.14f) {
-                last = first.first to last.second
+                last = InkSample(first.x, last.y, last.r)
             }
-            s.points.clear()
-            s.points.add(first)
-            s.points.add(last)
+            s.samples.clear()
+            s.samples.add(first)
+            s.samples.add(last)
             s.straightened = true
-            s.rebuildPath()
             try { performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) } catch (_: Throwable) {}
             invalidate()
         }
     }
 
-    // Core + Wetness ink paints
-    private val wetGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    // Smooth variable-width paints
+    private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
         isDither = true
     }
-    private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val inkDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        isDither = true
+    }
+    private val wetGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
@@ -140,15 +125,15 @@ class InkCanvasView(context: Context) : View(context) {
         }
 
     var penColor: Int = Color.parseColor("#0F172A")
-    var penWidthWorld: Float = 8.0f
+    var penWidthWorld: Float = 7.0f
     var wetness: Float = 0.70f
     var eraserWidthWorld: Float = 36.0f
 
     var sheetOpacity: Float = 1.0f
-        set(value) {
-            field = value.coerceIn(0f, 1f)
-            invalidate()
-        }
+        set(value) { field = value.coerceIn(0f, 1f); invalidate() }
+
+    var hideAnnotations: Boolean = false
+        set(value) { field = value; invalidate() }
 
     var hideVisualGuides: Boolean = false
         set(value) { field = value; invalidate() }
@@ -209,7 +194,7 @@ class InkCanvasView(context: Context) : View(context) {
         val s = activeStroke ?: return
         activeStroke = null
         val elapsed = System.currentTimeMillis() - activeStrokeStartMs
-        if (s.points.size <= 4 || activeStrokeMovedPx < dpF(14f) || elapsed < 160L) {
+        if (s.samples.size <= 4 || activeStrokeMovedPx < dpF(14f) || elapsed < 160L) {
             if (strokes.isNotEmpty() && strokes.last().id == s.id) {
                 strokes.removeAt(strokes.lastIndex)
                 if (undoStack.isNotEmpty()) undoStack.removeAt(undoStack.lastIndex)
@@ -225,38 +210,54 @@ class InkCanvasView(context: Context) : View(context) {
             canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), sheetFillPaint)
         }
 
-        canvas.save()
-        canvas.translate(viewOffsetX, viewOffsetY)
-        canvas.scale(viewScale, viewScale)
+        if (!hideAnnotations) {
+            canvas.save()
+            canvas.translate(viewOffsetX, viewOffsetY)
+            canvas.scale(viewScale, viewScale)
 
-        for (s in strokes) {
-            if (s.isEraser) {
-                if (alpha > 0) {
-                    erasePaint.strokeWidth = s.widthWorld
-                    erasePaint.alpha = alpha
-                    canvas.drawPath(s.path, erasePaint)
+            for (s in strokes) {
+                val pts = s.samples
+                if (pts.isEmpty()) continue
+
+                if (s.isEraser) {
+                    if (alpha > 0) {
+                        erasePaint.strokeWidth = s.baseWidthWorld
+                        erasePaint.alpha = alpha
+                        for (i in 1 until pts.size) {
+                            canvas.drawLine(pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y, erasePaint)
+                        }
+                    }
+                    continue
                 }
-            } else {
-                val baseW = max(2f, s.widthWorld)
-                // Soft wet-ink outer feather pass (gives authentic wet gel/fountain pen feel)
-                if (s.wetness > 0.05f) {
-                    val glowAlpha = (s.wetness * 62f).roundToInt().coerceIn(8, 72)
-                    wetGlowPaint.color = Color.argb(
-                        glowAlpha,
-                        Color.red(s.color),
-                        Color.green(s.color),
-                        Color.blue(s.color)
-                    )
-                    wetGlowPaint.strokeWidth = baseW * (1.0f + s.wetness * 0.42f)
-                    canvas.drawPath(s.path, wetGlowPaint)
+
+                // Soft wet-ink glow pass for authentic fountain/PDF feel
+                val drawGlow = s.wetness > 0.08f
+                if (drawGlow) {
+                    val glowAlpha = (s.wetness * 48f).roundToInt().coerceIn(6, 56)
+                    wetGlowPaint.color = Color.argb(glowAlpha, Color.red(s.color), Color.green(s.color), Color.blue(s.color))
                 }
-                // Crisp inner ink core
                 inkPaint.color = s.color
-                inkPaint.strokeWidth = baseW
-                canvas.drawPath(s.path, inkPaint)
+                inkDotPaint.color = s.color
+
+                if (pts.size == 1) {
+                    val p = pts[0]
+                    canvas.drawCircle(p.x, p.y, max(0.8f, p.r), inkDotPaint)
+                } else {
+                    for (i in 1 until pts.size) {
+                        val a = pts[i - 1]
+                        val b = pts[i]
+                        val segW = max(1.2f, (a.r + b.r)) // variable diameter from velocity!
+                        if (drawGlow) {
+                            wetGlowPaint.strokeWidth = segW * (1.0f + s.wetness * 0.35f)
+                            canvas.drawLine(a.x, a.y, b.x, b.y, wetGlowPaint)
+                        }
+                        inkPaint.strokeWidth = segW
+                        canvas.drawLine(a.x, a.y, b.x, b.y, inkPaint)
+                    }
+                }
             }
+            canvas.restore()
         }
-        canvas.restore()
 
         if (activeTool == Tool.CROP && !hideCropChrome) {
             drawCropOverlay(canvas)
@@ -279,24 +280,27 @@ class InkCanvasView(context: Context) : View(context) {
                     gestureMode = GestureMode.DRAW
                     eraseStrokeAt(x, y)
                 } else {
+                    if (hideAnnotations) hideAnnotations = false
                     gestureMode = GestureMode.DRAW
                     saveUndoSnapshot()
                     val isArea = activeTool == Tool.ERASER_AREA
+                    val baseW = if (isArea) max(12f, eraserWidthWorld) else max(2.2f, penWidthWorld)
+                    val wx = screenToWorldX(x); val wy = screenToWorldY(y)
+                    val startR = baseW * 0.52f
                     val stroke = Stroke(
                         id = nextId++,
                         isEraser = isArea,
                         color = penColor,
-                        widthWorld = if (isArea) max(12f, eraserWidthWorld) else max(2.5f, penWidthWorld),
+                        baseWidthWorld = baseW,
                         wetness = wetness
                     )
-                    stroke.points.add(screenToWorldX(x) to screenToWorldY(y))
-                    stroke.rebuildPath()
+                    stroke.samples.add(InkSample(wx, wy, startR))
                     strokes.add(stroke)
                     activeStroke = stroke
                     activeStrokeStartMs = System.currentTimeMillis()
+                    lastSampleTimeMs = event.eventTime
                     activeStrokeMovedPx = 0f
-                    activeStrokeDownX = x; activeStrokeDownY = y
-                    lastMoveRawX = x; lastMoveRawY = y
+                    lastSmoothX = wx; lastSmoothY = wy; lastSmoothR = startR
                     invalidate()
                 }
                 return true
@@ -304,7 +308,6 @@ class InkCanvasView(context: Context) : View(context) {
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (event.pointerCount >= 2) {
-                    // Cancel accidental ink dot left by 1st finger before pinch!
                     cancelActiveStrokeIfAccidentalDot()
                     gestureMode = GestureMode.PINCH
                     val x0 = event.getX(0); val y0 = event.getY(0)
@@ -326,7 +329,6 @@ class InkCanvasView(context: Context) : View(context) {
                             val span = max(1f, hypot(x1 - x0, y1 - y0))
                             val midX = (x0 + x1) * 0.5f; val midY = (y0 + y1) * 0.5f
 
-                            // Damped smooth zoom & pan — never jumps wildly!
                             val rawRatio = (span / max(1f, lastPinchSpan)).coerceIn(0.88f, 1.14f)
                             val smoothRatio = 1f + (rawRatio - 1f) * 0.72f
                             val newScale = (viewScale * smoothRatio).coerceIn(MIN_ZOOM, MAX_ZOOM)
@@ -338,19 +340,15 @@ class InkCanvasView(context: Context) : View(context) {
                             viewOffsetY = (midY - (midY - viewOffsetY) * actualRatio) + dy
                             viewScale = newScale
 
-                            lastPinchSpan = span
-                            lastPinchMidX = midX
-                            lastPinchMidY = midY
+                            lastPinchSpan = span; lastPinchMidX = midX; lastPinchMidY = midY
                             onZoomChanged?.invoke(viewScale)
                             invalidate()
                         }
                     }
 
                     GestureMode.PAN -> {
-                        val dx = (x - lastPanX) * 0.82f
-                        val dy = (y - lastPanY) * 0.82f
-                        viewOffsetX += dx
-                        viewOffsetY += dy
+                        viewOffsetX += (x - lastPanX) * 0.82f
+                        viewOffsetY += (y - lastPanY) * 0.82f
                         lastPanX = x; lastPanY = y
                         invalidate()
                     }
@@ -361,32 +359,18 @@ class InkCanvasView(context: Context) : View(context) {
                         } else {
                             val s = activeStroke ?: return true
                             if (!s.straightened) {
-                                val stepDist = hypot(x - lastMoveRawX, y - lastMoveRawY)
-                                activeStrokeMovedPx += stepDist
-                                lastMoveRawX = x; lastMoveRawY = y
-
-                                for (h in 0 until event.historySize) {
-                                    s.points.add(screenToWorldX(event.getHistoricalX(h)) to screenToWorldY(event.getHistoricalY(h)))
-                                }
-                                s.points.add(screenToWorldX(x) to screenToWorldY(y))
-                                s.rebuildPath()
-
-                                // Restart hold-to-straighten timer while moving
+                                addSmoothSample(s, x, y, event.eventTime)
                                 uiHandler.removeCallbacks(straightenRunnable)
-                                if (!s.isEraser && activeStrokeMovedPx > dpF(16f)) {
+                                if (!s.isEraser && activeStrokeMovedPx > dpF(18f)) {
                                     uiHandler.postDelayed(straightenRunnable, 420L)
                                 }
                             } else {
-                                // Already straightened — allow aiming the end point smoothly!
-                                val first = s.points.first()
-                                var nx = screenToWorldX(x)
-                                var ny = screenToWorldY(y)
-                                val dx = nx - first.first
-                                val dy = ny - first.second
-                                if (abs(dy) < abs(dx) * 0.14f) ny = first.second
-                                else if (abs(dx) < abs(dy) * 0.14f) nx = first.first
-                                s.points[s.points.lastIndex] = nx to ny
-                                s.rebuildPath()
+                                val first = s.samples.first()
+                                var nx = screenToWorldX(x); var ny = screenToWorldY(y)
+                                val dx = nx - first.x; val dy = ny - first.y
+                                if (abs(dy) < abs(dx) * 0.14f) ny = first.y
+                                else if (abs(dx) < abs(dy) * 0.14f) nx = first.x
+                                s.samples[s.samples.lastIndex] = InkSample(nx, ny, lastSmoothR)
                             }
                             invalidate()
                         }
@@ -412,13 +396,46 @@ class InkCanvasView(context: Context) : View(context) {
         return true
     }
 
+    private fun addSmoothSample(s: Stroke, sx: Float, sy: Float, eventTimeMs: Long) {
+        val wx = screenToWorldX(sx)
+        val wy = screenToWorldY(sy)
+        val distW = hypot(wx - lastSmoothX, wy - lastSmoothY)
+        val distPx = distW * viewScale
+        if (distPx < 1.8f) return // drop micro-jitter tremor!
+
+        activeStrokeMovedPx += distPx
+        val dt = max(1L, eventTimeMs - lastSampleTimeMs).toFloat()
+        val velocity = distPx / dt // px per ms
+
+        // Exponential smoothing removes hand shakiness for buttery PDF-like curves
+        val smoothFactor = 0.42f
+        val nx = lastSmoothX + (wx - lastSmoothX) * smoothFactor
+        val ny = lastSmoothY + (wy - lastSmoothY) * smoothFactor
+
+        // Variable pen thickness: slow = thick, fast = thin (real ink/fountain pen dynamics)
+        val baseR = s.baseWidthWorld * 0.5f
+        val targetR = if (s.isEraser) {
+            baseR
+        } else {
+            val vNorm = (velocity / 1.8f).coerceIn(0f, 1f)
+            baseR * (1.28f - vNorm * 0.62f)
+        }
+        val nr = lastSmoothR * 0.65f + targetR * 0.35f
+
+        s.samples.add(InkSample(nx, ny, nr))
+        lastSmoothX = nx
+        lastSmoothY = ny
+        lastSmoothR = nr
+        lastSampleTimeMs = eventTimeMs
+    }
+
     private fun eraseStrokeAt(sx: Float, sy: Float) {
         val wx = screenToWorldX(sx); val wy = screenToWorldY(sy)
         val hitR = max(eraserWidthWorld * 0.6f, 14f / max(0.2f, viewScale))
         val hitRSq = hitR * hitR
         val idx = strokes.indexOfLast { s ->
-            !s.isEraser && s.points.any { (px, py) ->
-                val dx = px - wx; val dy = py - wy
+            !s.isEraser && s.samples.any { p ->
+                val dx = p.x - wx; val dy = p.y - wy
                 dx * dx + dy * dy <= hitRSq
             }
         }
