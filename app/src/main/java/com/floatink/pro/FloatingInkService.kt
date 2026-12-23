@@ -121,6 +121,7 @@ class FloatingInkService : Service() {
     private lateinit var expandedParams: WindowManager.LayoutParams
     private lateinit var inkView: InkCanvasView
     private lateinit var barContainer: LinearLayout
+    private var quickRow: LinearLayout? = null
     private lateinit var barLayoutParams: FrameLayout.LayoutParams
     private val resizeViews = mutableListOf<View>()
 
@@ -813,6 +814,7 @@ class FloatingInkService : Service() {
 
         // Single clean side-by-side [Hide] [🔒] floating chip (top-right, no duplicate lock!)
         val quickRow = LinearLayout(this).apply {
+            this@FloatingInkService.quickRow = this
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
@@ -843,8 +845,8 @@ class FloatingInkService : Service() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.END
             ).apply {
-                topMargin = dp(70f)
-                rightMargin = dp(8f)
+                topMargin = dp(108f)
+                rightMargin = dp(10f)
             }
         )
 
@@ -2059,6 +2061,7 @@ class FloatingInkService : Service() {
         isUiHidden = hide
         inkView.hideVisualGuides = hide
         barContainer.visibility = if (hide || isResizeMode || isTouchLocked) View.GONE else View.VISIBLE
+        quickRow?.visibility = if (hide || isTouchLocked) View.GONE else View.VISIBLE
         setResizeChromeVisible(isResizeMode && !hide && !isTouchLocked)
         if (hide) {
             hideAllSubBars()
