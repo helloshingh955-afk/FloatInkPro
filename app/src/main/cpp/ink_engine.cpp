@@ -764,7 +764,7 @@ JNIEXPORT jint JNICALL Java_com_floatink_pro_InkNative_nativeGetStrokeCount(JNIE
 JNIEXPORT void JNICALL Java_com_floatink_pro_InkNative_nativeRenderAll(
         JNIEnv* env, jobject, jlong ptr, jobject bmp, jfloat scale, jfloat ox, jfloat oy) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
-    if (eng) eng->renderAll(env, bmp, scale, ox, oy);
+    if (eng) eng->renderAllUnlocked(env, bmp, scale, ox, oy);
 }
 JNIEXPORT void JNICALL Java_com_floatink_pro_InkNative_nativeClearAll(JNIEnv* env, jobject, jlong ptr, jobject bmp) {
     auto* eng = reinterpret_cast<InkEngine*>(ptr);
