@@ -692,6 +692,27 @@ class FloatingInkService : Service() {
         }
         mainPill.addView(btnEraser)
 
+        // PNG Crop button — placed directly on the LEFT side of 'Clr'
+        val btnCropToolbar = makeSmallBtn("✂", Color.parseColor("#E0F2FE"), Color.parseColor("#0B4FD6"), padHDp = 5f, textSp = 11f).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(25f), dp(25f)).apply {
+                marginEnd = dp(3f)
+            }
+            setOnClickListener {
+                hideAllSubBars()
+                if (isResizeMode) setResizeMode(false)
+                expandedParams.x = 0; expandedParams.y = 0
+                expandedParams.width = screenW; expandedParams.height = screenH
+                if (isAddedExpanded) {
+                    try { wm.updateViewLayout(expandedRoot, expandedParams) } catch (_: Throwable) {}
+                }
+                inkView.hideCropChrome = false
+                inkView.activeTool = InkCanvasView.Tool.CROP
+                cropSubBar.visibility = View.VISIBLE
+                refreshToolbarState()
+            }
+        }
+        mainPill.addView(btnCropToolbar)
+
         // Always-visible Erase All (replaces Undo)
         btnUndo = makeSmallBtn("Clr", Color.parseColor("#FEE2E2"), Color.parseColor("#DC2626"), padHDp = 5f, textSp = 10f).apply {
             alpha = 1.0f
@@ -704,6 +725,21 @@ class FloatingInkService : Service() {
             }
         }
         mainPill.addView(btnUndo)
+
+        // Hide Annotation toggle (distinct eye symbol 👁 / 🙈)
+        val btnHideToolbar = makeSmallBtn("👁", Color.parseColor("#EEF2F7"), Color.parseColor("#0F172A"), padHDp = 4f, textSp = 11f).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(25f), dp(25f)).apply {
+                marginEnd = dp(3f)
+            }
+            setOnClickListener {
+                val nowHidden = !inkView.hideAnnotations
+                inkView.hideAnnotations = nowHidden
+                text = if (nowHidden) "🙈" else "👁"
+                background = roundedBg(if (nowHidden) Color.parseColor("#0B4FD6") else Color.parseColor("#EEF2F7"), 8f)
+                setTextColor(if (nowHidden) Color.WHITE else Color.parseColor("#0F172A"))
+            }
+        }
+        mainPill.addView(btnHideToolbar)
 
         // Pan / Continuous Scroll (✋)
         btnPan = makeSmallBtn("✋", padHDp = 3f).apply {
@@ -811,68 +847,6 @@ class FloatingInkService : Service() {
             rightMargin = dp(6f)
         }
         expandedRoot.addView(barContainer, barLayoutParams)
-
-        // Single clean side-by-side [Hide] [🔒] floating chip (top-right, no duplicate lock!)
-        val quickRow = LinearLayout(this).apply {
-            this@FloatingInkService.quickRow = this
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val btnHideAnno = makeSmallBtn("Hide", Color.parseColor("#E60F172A"), Color.WHITE, padHDp = 7f, textSp = 10.5f).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28f)).apply {
-                marginEnd = dp(5f)
-            }
-            setOnClickListener {
-                val nowHidden = !inkView.hideAnnotations
-                inkView.hideAnnotations = nowHidden
-                text = if (nowHidden) "Show" else "Hide"
-                background = roundedBg(if (nowHidden) Color.parseColor("#0B4FD6") else Color.parseColor("#E60F172A"), 10f)
-            }
-        }
-        val btnSingleLock = makeSmallBtn("🔒", Color.parseColor("#E60F172A"), Color.WHITE, padHDp = 6f, textSp = 12f).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(30f), dp(28f))
-            setOnClickListener {
-                hideAllSubBars()
-                setTouchLock(!isTouchLocked)
-            }
-        }
-        quickRow.addView(btnHideAnno)
-        quickRow.addView(btnSingleLock)
-        expandedRoot.addView(
-            quickRow,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.END
-            ).apply {
-                topMargin = dp(108f)
-                rightMargin = dp(10f)
-            }
-        )
-
-        // Exact red-circle position: 🔒 Lock button right under ✕
-        val cornerLockBtn = TextView(this).apply {
-            text = "🔒"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#E60F172A"))
-                setStroke(max(1, dp(1.4f)), Color.parseColor("#38BDF8"))
-            }
-            elevation = dp(8f).toFloat()
-            setOnClickListener {
-                hideAllSubBars()
-                setTouchLock(true)
-            }
-        }
-        expandedRoot.addView(
-            cornerLockBtn,
-            FrameLayout.LayoutParams(dp(34f), dp(34f), Gravity.TOP or Gravity.END).apply {
-                topMargin = dp(70f)
-                rightMargin = dp(8f)
-            }
-        )
 
         refreshToolbarState()
     }
@@ -1923,8 +1897,8 @@ class FloatingInkService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = prefs.getInt("uibubble_x", dp(18f))
-            y = prefs.getInt("uibubble_y", dp(120f))
+            x = (screenW - sizePx - dp(10f)).coerceAtLeast(0)
+            y = dp(76f)
         }
         clampUiBubblePosition()
 
@@ -1988,11 +1962,7 @@ class FloatingInkService : Service() {
                                 .putInt("uibubble_y", uiBubbleParams.y)
                                 .apply()
                         } else if (!longPressed) {
-                            if (isTouchLocked) {
-                                setTouchLock(false)
-                            } else {
-                                setUiHidden(!isUiHidden)
-                            }
+                            setTouchLock(!isTouchLocked)
                         }
                         true
                     }
@@ -2017,7 +1987,7 @@ class FloatingInkService : Service() {
                 setStroke(dp(1.8f), Color.parseColor("#F59E0B"))
             }
         } else {
-            uiBubble.text = "●"
+            uiBubble.text = "🔓"
             uiBubble.setTextColor(Color.WHITE)
             uiBubble.alpha = 0.62f
             uiBubble.background = GradientDrawable().apply {
@@ -2029,7 +1999,7 @@ class FloatingInkService : Service() {
     }
 
     private fun syncUiBubbleVisibility() {
-        val wantBubble = isAddedExpanded && (isUiHidden || isTouchLocked) && !captureInProgress
+        val wantBubble = isAddedExpanded && !captureInProgress
         if (wantBubble && !isUiBubbleAdded) {
             try {
                 clampUiBubblePosition()
