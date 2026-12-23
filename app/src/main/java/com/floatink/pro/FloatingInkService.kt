@@ -583,7 +583,7 @@ class FloatingInkService : Service() {
                 updatePageBadge(current, total)
             }
             onUndoStateChanged = { canUndo ->
-                if (::btnUndo.isInitialized) btnUndo.alpha = if (canUndo) 1.0f else 0.36f
+                if (::btnUndo.isInitialized) btnUndo.alpha = 1.0f
             }
             onFeedback = { msg -> showToast(msg) }
         }
@@ -597,7 +597,7 @@ class FloatingInkService : Service() {
 
         // Toggle-only Resize Chrome (default GONE -> zero accidental resizes!)
         buildResizeChrome()
-        setResizeChromeVisible(true)
+        setResizeChromeVisible(isResizeMode && !isUiHidden && !isTouchLocked)
 
         // Main draggable horizontal pill toolbar
         barContainer = LinearLayout(this).apply {
@@ -691,13 +691,16 @@ class FloatingInkService : Service() {
         }
         mainPill.addView(btnEraser)
 
-        // Undo (↩)
-        btnUndo = makeSmallBtn("↩", padHDp = 5f, textSp = 12f).apply {
-            alpha = 0.36f
-            layoutParams = LinearLayout.LayoutParams(dp(25f), dp(25f)).apply {
+        // Always-visible Erase All (replaces Undo)
+        btnUndo = makeSmallBtn("Clr", Color.parseColor("#FEE2E2"), Color.parseColor("#DC2626"), padHDp = 5f, textSp = 10f).apply {
+            alpha = 1.0f
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(25f)).apply {
                 marginEnd = dp(3f)
             }
-            setOnClickListener { inkView.undo() }
+            setOnClickListener {
+                inkView.clearAll()
+                showToast("Saaf ho gaya!")
+            }
         }
         mainPill.addView(btnUndo)
 
@@ -1783,7 +1786,7 @@ class FloatingInkService : Service() {
         )
         btnGoogle.setTextColor(if (googleAdded) Color.WHITE else Color.parseColor("#0B4FD6"))
 
-        btnUndo.alpha = if (inkView.canUndo()) 1.0f else 0.36f
+        btnUndo.alpha = 1.0f
 
         if (::miniDot.isInitialized) {
             miniDot.background = GradientDrawable().apply {
@@ -2044,7 +2047,7 @@ class FloatingInkService : Service() {
                 expandedRoot.background = null
                 wm.updateViewLayout(expandedRoot, expandedParams)
                 barContainer.visibility = View.GONE
-                setResizeChromeVisible(true)
+                setResizeChromeVisible(isResizeMode && !isUiHidden && !isTouchLocked)
                 inkView.hideVisualGuides = true
                 showToast("Tala ON — tap 🔒 to unlock")
             } else {
@@ -2058,7 +2061,7 @@ class FloatingInkService : Service() {
                 isUiHidden = false
                 inkView.hideVisualGuides = false
                 barContainer.visibility = View.VISIBLE
-                setResizeChromeVisible(true)
+                setResizeChromeVisible(isResizeMode && !isUiHidden && !isTouchLocked)
                 refreshToolbarState()
             }
             syncUiBubbleVisibility()
@@ -2601,7 +2604,7 @@ class FloatingInkService : Service() {
                     updateGoogleReadyBanner("Clipboard img ready ✓ — camera/upload tap karein")
                     setGoogleFocusable(false)
                     googleWebView?.loadUrl(GOOGLE_IMAGES_URL)
-                    showToast("Clipboard image ready — Google camera icon tap karein")
+                    showToast("Image ready ✓ — Upload/camera ya Share button dabayein")
                 } else {
                     showToast("Clipboard me image nahi mili — 'Screen' button try karein")
                 }
@@ -2681,6 +2684,8 @@ class FloatingInkService : Service() {
     // 5. FULL-SCREEN CAPTURE ENGINE (CROP PNG + GOOGLE DIRECT SCREEN SEARCH)
     // =========================================================================
 
+    private var cachedProjection: MediaProjection? = null
+
     private fun beginCaptureFlow(purpose: CapturePurpose) {
         if (captureInProgress) return
         captureInProgress = true
@@ -2692,7 +2697,7 @@ class FloatingInkService : Service() {
 
         // Keep inkView VISIBLE so annotations + transparent sheet appear inside the screenshot!
         barContainer.visibility = View.INVISIBLE
-        setResizeChromeVisible(true)
+        setResizeChromeVisible(isResizeMode && !isUiHidden && !isTouchLocked)
         inkView.hideCropChrome = true
         inkView.hideVisualGuides = true
         if (isUiBubbleAdded) {
@@ -2702,13 +2707,18 @@ class FloatingInkService : Service() {
 
         mainHandler.postDelayed({
             if (serviceDestroyed) return@postDelayed
-            try {
-                val i = Intent(this, CaptureRequestActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            val existing = cachedProjection
+            if (existing != null) {
+                runCaptureWithProjection(existing)
+            } else {
+                try {
+                    val i = Intent(this, CaptureRequestActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                    }
+                    startActivity(i)
+                } catch (_: Throwable) {
+                    restoreAfterCapture("Capture dialog open nahi hua")
                 }
-                startActivity(i)
-            } catch (_: Throwable) {
-                restoreAfterCapture("Capture dialog open nahi hua")
             }
         }, 110L)
     }
@@ -2753,6 +2763,7 @@ class FloatingInkService : Service() {
             return
         }
         activeProjection = mp
+        cachedProjection = mp
 
         updateScreenMetrics()
         val capW = screenW.coerceAtLeast(320)
@@ -2886,6 +2897,83 @@ class FloatingInkService : Service() {
         }, 380L)
     }
 
+    private fun runCaptureWithProjection(mp: MediaProjection) {
+        val purpose = capturePurpose
+        val cropRectSnapshot = pendingCropRect?.let { Rect(it) }
+        startForegroundCompat(includeProjection = true)
+        updateScreenMetrics()
+        val capW = screenW.coerceAtLeast(320)
+        val capH = screenH.coerceAtLeast(480)
+        val density = resources.displayMetrics.densityDpi
+        val thread = HandlerThread("FloatInkCapture").also { it.start() }
+        captureThread = thread
+        val bgHandler = Handler(thread.looper)
+        val capturedOnce = AtomicBoolean(false)
+
+        mainHandler.postDelayed({
+            if (serviceDestroyed || capturedOnce.get()) return@postDelayed
+            try {
+                val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
+                activeImageReader = reader
+                reader.setOnImageAvailableListener({ ir ->
+                    val img = try { ir.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
+                    if (!capturedOnce.compareAndSet(false, true)) { try { img.close() } catch (_: Throwable) {}; return@setOnImageAvailableListener }
+                    val finalBmp = try {
+                        val plane = img.planes[0]
+                        val buf = plane.buffer
+                        val pxStride = plane.pixelStride
+                        val rowStride = plane.rowStride
+                        val rowPad = (rowStride - pxStride * capW).coerceAtLeast(0)
+                        val padW = capW + (if (pxStride > 0) rowPad / pxStride else 0)
+                        val rawBmp = Bitmap.createBitmap(padW, capH, Bitmap.Config.ARGB_8888)
+                        rawBmp.copyPixelsFromBuffer(buf)
+                        val fullBmp = if (padW != capW) Bitmap.createBitmap(rawBmp, 0, 0, capW, capH).also { rawBmp.recycle() } else rawBmp
+                        if (purpose == CapturePurpose.CROP_TO_GALLERY && cropRectSnapshot != null) {
+                            val sx = fullBmp.width.toFloat() / capW.toFloat()
+                            val sy = fullBmp.height.toFloat() / capH.toFloat()
+                            val l = (cropRectSnapshot.left * sx).roundToInt().coerceIn(0, fullBmp.width - 2)
+                            val t = (cropRectSnapshot.top * sy).roundToInt().coerceIn(0, fullBmp.height - 2)
+                            val r = (cropRectSnapshot.right * sx).roundToInt().coerceIn(l + 2, fullBmp.width)
+                            val b = (cropRectSnapshot.bottom * sy).roundToInt().coerceIn(t + 2, fullBmp.height)
+                            Bitmap.createBitmap(fullBmp, l, t, r - l, b - t).also { if (it !== fullBmp) fullBmp.recycle() }
+                        } else fullBmp
+                    } catch (_: Throwable) { null } finally { try { img.close() } catch (_: Throwable) {} }
+
+                    mainHandler.post {
+                        cleanupCaptureResources()
+                        if (finalBmp == null) {
+                            restoreAfterCapture("Capture fail hua")
+                        } else if (purpose == CapturePurpose.CROP_TO_GALLERY) {
+                            restoreAfterCapture(null)
+                            saveBitmapToGallery(finalBmp)
+                        } else {
+                            val tempUri = TempImageProvider.saveBitmapAsTempPng(this, finalBmp, "screen")
+                            try { if (!finalBmp.isRecycled) finalBmp.recycle() } catch (_: Throwable) {}
+                            restoreAfterCapture(null)
+                            if (tempUri != null) {
+                                pendingGoogleImageUri = tempUri
+                                lastGoogleImageUri = tempUri
+                                if (!googleAdded) openGoogleTab()
+                                updateGoogleReadyBanner("Screen ready ✓ — camera/upload tap karein")
+                                googleWebView?.loadUrl(GOOGLE_IMAGES_URL)
+                                showToast("Screen ready — Google camera icon tap karein")
+                            }
+                        }
+                    }
+                }, bgHandler)
+                activeVirtualDisplay = mp.createVirtualDisplay(
+                    "FloatInkShot", capW, capH, density,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    reader.surface, null, bgHandler
+                )
+            } catch (_: Throwable) {
+                cachedProjection = null
+                cleanupCaptureResources()
+                restoreAfterCapture("Permission dobara dein")
+            }
+        }, 160L)
+    }
+
     private fun cleanupCaptureResources() {
         captureTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         captureTimeoutRunnable = null
@@ -2894,7 +2982,7 @@ class FloatingInkService : Service() {
         activeVirtualDisplay = null
         try { activeImageReader?.close() } catch (_: Throwable) {}
         activeImageReader = null
-        try { activeProjection?.stop() } catch (_: Throwable) {}
+        // Keep cachedProjection alive for single-permission session reuse
         activeProjection = null
         try { captureThread?.quitSafely() } catch (_: Throwable) {}
         captureThread = null
@@ -2968,6 +3056,8 @@ class FloatingInkService : Service() {
         serviceDestroyed = true
         mainHandler.removeCallbacksAndMessages(null)
         cleanupCaptureResources()
+        try { cachedProjection?.stop() } catch (_: Throwable) {}
+        cachedProjection = null
         destroyGoogleTab()
 
         if (::wm.isInitialized) {
