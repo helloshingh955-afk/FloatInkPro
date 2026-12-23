@@ -994,9 +994,7 @@ class FloatingInkService : Service() {
             resizeViews.add(wrap)
         }
 
-        addCorner(Gravity.TOP or Gravity.START, 1 or 4, Gravity.TOP or Gravity.START)
-        addCorner(Gravity.TOP or Gravity.END, 2 or 4, Gravity.TOP or Gravity.END)
-        addCorner(Gravity.BOTTOM or Gravity.START, 1 or 8, Gravity.BOTTOM or Gravity.START)
+        // Clean video-style resizer: only bottom-right corner & bottom edge active
         addCorner(Gravity.BOTTOM or Gravity.END, 2 or 8, Gravity.BOTTOM or Gravity.END)
     }
 
@@ -1247,7 +1245,7 @@ class FloatingInkService : Service() {
                 refreshToolbarState()
             }
         }
-        val btnClearPage = makeSmallBtn("Clear Pg", Color.parseColor("#FEE2E2"), Color.parseColor("#DC2626"), padHDp = 7f, textSp = 10.5f).apply {
+        val btnClearPage = makeSmallBtn("Erase All", Color.parseColor("#FEE2E2"), Color.parseColor("#DC2626"), padHDp = 7f, textSp = 10.5f).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(27f))
             setOnClickListener {
                 inkView.clearCurrentPage()
@@ -1529,7 +1527,7 @@ class FloatingInkService : Service() {
                 }
             }
         }
-        val btnClearAll = makeSmallBtn("Clr All", Color.parseColor("#FEE2E2"), Color.parseColor("#991B1B"), padHDp = 6f, textSp = 10f).apply {
+        val btnClearAll = makeSmallBtn("Erase All", Color.parseColor("#FEE2E2"), Color.parseColor("#991B1B"), padHDp = 6f, textSp = 10f).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(26f))
             setOnClickListener {
                 inkView.clearAll()
@@ -1949,7 +1947,7 @@ class FloatingInkService : Service() {
                                 .apply()
                         } else if (!longPressed) {
                             if (isTouchLocked) {
-                                showToast("Tala kholne ke liye bubble ko hold karein")
+                                setTouchLock(false)
                             } else {
                                 setUiHidden(!isUiHidden)
                             }
@@ -2048,7 +2046,7 @@ class FloatingInkService : Service() {
                 barContainer.visibility = View.GONE
                 setResizeChromeVisible(true)
                 inkView.hideVisualGuides = true
-                showToast("Tala ON — neeche ki app chalayein (Hold 🔒 to unlock)")
+                showToast("Tala ON — tap 🔒 to unlock")
             } else {
                 expandedParams.flags = expandedParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                 expandedRoot.background = GradientDrawable().apply {

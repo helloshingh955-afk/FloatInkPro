@@ -7,7 +7,10 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
 import android.util.TypedValue
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.abs
@@ -31,8 +34,10 @@ class InkCanvasView(context: Context) : View(context) {
         val isEraser: Boolean,
         val color: Int,
         val widthWorld: Float,
+        val wetness: Float,
         val points: MutableList<Pair<Float, Float>> = mutableListOf(),
-        val path: Path = Path()
+        val path: Path = Path(),
+        var straightened: Boolean = false
     ) {
         fun rebuildPath() {
             path.reset()
@@ -40,7 +45,12 @@ class InkCanvasView(context: Context) : View(context) {
             val (x0, y0) = points[0]
             path.moveTo(x0, y0)
             if (points.size == 1) {
-                path.lineTo(x0 + 0.5f, y0 + 0.5f)
+                path.lineTo(x0 + 0.4f, y0 + 0.4f)
+                return
+            }
+            if (straightened && points.size >= 2) {
+                val (lx, ly) = points.last()
+                path.lineTo(lx, ly)
                 return
             }
             for (i in 1 until points.size) {
@@ -56,14 +66,51 @@ class InkCanvasView(context: Context) : View(context) {
     companion object {
         const val DEFAULT_PAGES = 1
         const val MIN_ZOOM = 0.25f
-        const val MAX_ZOOM = 10.0f
+        const val MAX_ZOOM = 8.0f
     }
 
     private val strokes = mutableListOf<Stroke>()
     private val undoStack = mutableListOf<List<Stroke>>()
     private var activeStroke: Stroke? = null
+    private var activeStrokeStartMs = 0L
+    private var activeStrokeMovedPx = 0f
+    private var activeStrokeDownX = 0f
+    private var activeStrokeDownY = 0f
+    private var lastMoveRawX = 0f
+    private var lastMoveRawY = 0f
     private var nextId = 1L
 
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val straightenRunnable = Runnable {
+        val s = activeStroke ?: return@Runnable
+        if (!s.isEraser && !s.straightened && s.points.size >= 4 && activeStrokeMovedPx > dpF(16f)) {
+            val first = s.points.first()
+            var last = s.points.last()
+            // Snap almost-horizontal or almost-vertical lines cleanly
+            val dx = last.first - first.first
+            val dy = last.second - first.second
+            if (abs(dy) < abs(dx) * 0.14f) {
+                last = last.first to first.second
+            } else if (abs(dx) < abs(dy) * 0.14f) {
+                last = first.first to last.second
+            }
+            s.points.clear()
+            s.points.add(first)
+            s.points.add(last)
+            s.straightened = true
+            s.rebuildPath()
+            try { performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) } catch (_: Throwable) {}
+            invalidate()
+        }
+    }
+
+    // Core + Wetness ink paints
+    private val wetGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        isDither = true
+    }
     private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -104,16 +151,10 @@ class InkCanvasView(context: Context) : View(context) {
         }
 
     var hideVisualGuides: Boolean = false
-        set(value) {
-            field = value
-            invalidate()
-        }
+        set(value) { field = value; invalidate() }
 
     var hideCropChrome: Boolean = false
-        set(value) {
-            field = value
-            invalidate()
-        }
+        set(value) { field = value; invalidate() }
 
     var topViewportInsetPx: Float = 0f
     var onZoomChanged: ((Float) -> Unit)? = null
@@ -163,6 +204,20 @@ class InkCanvasView(context: Context) : View(context) {
     private fun screenToWorldX(sx: Float): Float = (sx - viewOffsetX) / max(0.05f, viewScale)
     private fun screenToWorldY(sy: Float): Float = (sy - viewOffsetY) / max(0.05f, viewScale)
 
+    private fun cancelActiveStrokeIfAccidentalDot() {
+        uiHandler.removeCallbacks(straightenRunnable)
+        val s = activeStroke ?: return
+        activeStroke = null
+        val elapsed = System.currentTimeMillis() - activeStrokeStartMs
+        if (s.points.size <= 4 || activeStrokeMovedPx < dpF(14f) || elapsed < 160L) {
+            if (strokes.isNotEmpty() && strokes.last().id == s.id) {
+                strokes.removeAt(strokes.lastIndex)
+                if (undoStack.isNotEmpty()) undoStack.removeAt(undoStack.lastIndex)
+                onUndoStateChanged?.invoke(undoStack.isNotEmpty())
+            }
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         val alpha = (sheetOpacity * 255f).roundToInt().coerceIn(0, 255)
         if (alpha > 0) {
@@ -182,8 +237,22 @@ class InkCanvasView(context: Context) : View(context) {
                     canvas.drawPath(s.path, erasePaint)
                 }
             } else {
+                val baseW = max(2f, s.widthWorld)
+                // Soft wet-ink outer feather pass (gives authentic wet gel/fountain pen feel)
+                if (s.wetness > 0.05f) {
+                    val glowAlpha = (s.wetness * 62f).roundToInt().coerceIn(8, 72)
+                    wetGlowPaint.color = Color.argb(
+                        glowAlpha,
+                        Color.red(s.color),
+                        Color.green(s.color),
+                        Color.blue(s.color)
+                    )
+                    wetGlowPaint.strokeWidth = baseW * (1.0f + s.wetness * 0.42f)
+                    canvas.drawPath(s.path, wetGlowPaint)
+                }
+                // Crisp inner ink core
                 inkPaint.color = s.color
-                inkPaint.strokeWidth = max(2f, s.widthWorld)
+                inkPaint.strokeWidth = baseW
                 canvas.drawPath(s.path, inkPaint)
             }
         }
@@ -196,13 +265,13 @@ class InkCanvasView(context: Context) : View(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (activeTool == Tool.CROP) return handleCropTouch(event)
-        val x = event.x
-        val y = event.y
+        val x = event.x; val y = event.y
         if (!x.isFinite() || !y.isFinite()) return true
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
+                uiHandler.removeCallbacks(straightenRunnable)
                 if (activeTool == Tool.PAN_ZOOM) {
                     gestureMode = GestureMode.PAN
                     lastPanX = x; lastPanY = y
@@ -217,28 +286,37 @@ class InkCanvasView(context: Context) : View(context) {
                         id = nextId++,
                         isEraser = isArea,
                         color = penColor,
-                        widthWorld = if (isArea) max(12f, eraserWidthWorld) else max(2.5f, penWidthWorld)
+                        widthWorld = if (isArea) max(12f, eraserWidthWorld) else max(2.5f, penWidthWorld),
+                        wetness = wetness
                     )
                     stroke.points.add(screenToWorldX(x) to screenToWorldY(y))
                     stroke.rebuildPath()
                     strokes.add(stroke)
                     activeStroke = stroke
+                    activeStrokeStartMs = System.currentTimeMillis()
+                    activeStrokeMovedPx = 0f
+                    activeStrokeDownX = x; activeStrokeDownY = y
+                    lastMoveRawX = x; lastMoveRawY = y
                     invalidate()
                 }
                 return true
             }
+
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (event.pointerCount >= 2) {
-                    activeStroke = null
+                    // Cancel accidental ink dot left by 1st finger before pinch!
+                    cancelActiveStrokeIfAccidentalDot()
                     gestureMode = GestureMode.PINCH
                     val x0 = event.getX(0); val y0 = event.getY(0)
                     val x1 = event.getX(1); val y1 = event.getY(1)
                     lastPinchSpan = max(1f, hypot(x1 - x0, y1 - y0))
                     lastPinchMidX = (x0 + x1) * 0.5f
                     lastPinchMidY = (y0 + y1) * 0.5f
+                    invalidate()
                 }
                 return true
             }
+
             MotionEvent.ACTION_MOVE -> {
                 when (gestureMode) {
                     GestureMode.PINCH -> {
@@ -247,33 +325,69 @@ class InkCanvasView(context: Context) : View(context) {
                             val x1 = event.getX(1); val y1 = event.getY(1)
                             val span = max(1f, hypot(x1 - x0, y1 - y0))
                             val midX = (x0 + x1) * 0.5f; val midY = (y0 + y1) * 0.5f
-                            val ratio = (span / max(1f, lastPinchSpan)).coerceIn(0.75f, 1.35f)
-                            val newScale = (viewScale * ratio).coerceIn(MIN_ZOOM, MAX_ZOOM)
+
+                            // Damped smooth zoom & pan — never jumps wildly!
+                            val rawRatio = (span / max(1f, lastPinchSpan)).coerceIn(0.88f, 1.14f)
+                            val smoothRatio = 1f + (rawRatio - 1f) * 0.72f
+                            val newScale = (viewScale * smoothRatio).coerceIn(MIN_ZOOM, MAX_ZOOM)
                             val actualRatio = newScale / max(0.05f, viewScale)
-                            viewOffsetX = midX - (lastPinchMidX - viewOffsetX) * actualRatio
-                            viewOffsetY = midY - (lastPinchMidY - viewOffsetY) * actualRatio
+
+                            val dx = (midX - lastPinchMidX) * 0.80f
+                            val dy = (midY - lastPinchMidY) * 0.80f
+                            viewOffsetX = (midX - (midX - viewOffsetX) * actualRatio) + dx
+                            viewOffsetY = (midY - (midY - viewOffsetY) * actualRatio) + dy
                             viewScale = newScale
-                            lastPinchSpan = span; lastPinchMidX = midX; lastPinchMidY = midY
+
+                            lastPinchSpan = span
+                            lastPinchMidX = midX
+                            lastPinchMidY = midY
                             onZoomChanged?.invoke(viewScale)
                             invalidate()
                         }
                     }
+
                     GestureMode.PAN -> {
-                        viewOffsetX += (x - lastPanX)
-                        viewOffsetY += (y - lastPanY)
+                        val dx = (x - lastPanX) * 0.82f
+                        val dy = (y - lastPanY) * 0.82f
+                        viewOffsetX += dx
+                        viewOffsetY += dy
                         lastPanX = x; lastPanY = y
                         invalidate()
                     }
+
                     GestureMode.DRAW -> {
                         if (activeTool == Tool.ERASER_STROKE) {
                             eraseStrokeAt(x, y)
                         } else {
                             val s = activeStroke ?: return true
-                            for (h in 0 until event.historySize) {
-                                s.points.add(screenToWorldX(event.getHistoricalX(h)) to screenToWorldY(event.getHistoricalY(h)))
+                            if (!s.straightened) {
+                                val stepDist = hypot(x - lastMoveRawX, y - lastMoveRawY)
+                                activeStrokeMovedPx += stepDist
+                                lastMoveRawX = x; lastMoveRawY = y
+
+                                for (h in 0 until event.historySize) {
+                                    s.points.add(screenToWorldX(event.getHistoricalX(h)) to screenToWorldY(event.getHistoricalY(h)))
+                                }
+                                s.points.add(screenToWorldX(x) to screenToWorldY(y))
+                                s.rebuildPath()
+
+                                // Restart hold-to-straighten timer while moving
+                                uiHandler.removeCallbacks(straightenRunnable)
+                                if (!s.isEraser && activeStrokeMovedPx > dpF(16f)) {
+                                    uiHandler.postDelayed(straightenRunnable, 420L)
+                                }
+                            } else {
+                                // Already straightened — allow aiming the end point smoothly!
+                                val first = s.points.first()
+                                var nx = screenToWorldX(x)
+                                var ny = screenToWorldY(y)
+                                val dx = nx - first.first
+                                val dy = ny - first.second
+                                if (abs(dy) < abs(dx) * 0.14f) ny = first.second
+                                else if (abs(dx) < abs(dy) * 0.14f) nx = first.first
+                                s.points[s.points.lastIndex] = nx to ny
+                                s.rebuildPath()
                             }
-                            s.points.add(screenToWorldX(x) to screenToWorldY(y))
-                            s.rebuildPath()
                             invalidate()
                         }
                     }
@@ -281,11 +395,14 @@ class InkCanvasView(context: Context) : View(context) {
                 }
                 return true
             }
+
             MotionEvent.ACTION_POINTER_UP -> {
                 if (gestureMode == GestureMode.PINCH) gestureMode = GestureMode.WAIT_UP
                 return true
             }
+
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                uiHandler.removeCallbacks(straightenRunnable)
                 activeStroke = null
                 gestureMode = GestureMode.NONE
                 invalidate()
@@ -433,5 +550,5 @@ class InkCanvasView(context: Context) : View(context) {
     fun fitToContent() = resetView()
     fun resetView() { viewScale = 1f; viewOffsetX = 0f; viewOffsetY = 0f; onZoomChanged?.invoke(1f); invalidate() }
     fun syncRenderAll() = invalidate()
-    fun release() { strokes.clear(); undoStack.clear() }
+    fun release() { uiHandler.removeCallbacksAndMessages(null); strokes.clear(); undoStack.clear() }
 }
