@@ -34,7 +34,7 @@ import java.net.URLEncoder
 class SimpleGoogleOverlay(
     private val context: Context,
     private val wm: WindowManager,
-    private val onRequestScreenImage: (() -> Unit)? = null
+    private val onRequestScreenLens: (() -> Unit)? = null
 ) {
     private var root: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
@@ -46,12 +46,11 @@ class SimpleGoogleOverlay(
     private var notesBox: EditText? = null
     private var googleSection: LinearLayout? = null
     private var notesSection: LinearLayout? = null
-    private var pastedImageBanner: TextView? = null
-    private var pendingImageUri: Uri? = null
 
     private var isAdded = false
     private var isCollapsedToEdge = false
     private var isLocked = false
+    private var lastTabIsNotes = false
     private var currentNoteId: String? = null
 
     private fun dp(v: Float): Int =
@@ -66,10 +65,10 @@ class SimpleGoogleOverlay(
 
     fun isVisible(): Boolean = isAdded && !isCollapsedToEdge
 
-    fun toggle(startOnNotes: Boolean = false) {
-        if (!isAdded) show(startOnNotes)
-        else if (isCollapsedToEdge) expandFromEdge(startOnNotes)
-        else collapseToEdge()
+    fun openOnly(isNotes: Boolean) {
+        lastTabIsNotes = isNotes
+        if (!isAdded) show(isNotes)
+        else expandFromEdge(isNotes)
     }
 
     private fun setOverlayLocked(lock: Boolean) {
@@ -79,7 +78,6 @@ class SimpleGoogleOverlay(
         if (lock) {
             lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
             unlockBubble?.visibility = View.VISIBLE
-            Toast.makeText(context, "Locked — peeche ki app chalayein", Toast.LENGTH_SHORT).show()
         } else {
             lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv() and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
             unlockBubble?.visibility = View.GONE
@@ -87,17 +85,7 @@ class SimpleGoogleOverlay(
         try { wm.updateViewLayout(container, lp) } catch (_: Throwable) {}
     }
 
-    fun attachCapturedImage(uri: Uri) {
-        pendingImageUri = uri
-        if (!isAdded) show(false) else expandFromEdge(false)
-        pastedImageBanner?.apply {
-            text = "Image ready ✓ — Tap to search on Google"
-            visibility = View.VISIBLE
-        }
-        openImageInGoogle(uri)
-    }
-
-    private fun openImageInGoogle(uri: Uri) {
+    fun openImageInGoogleLens(uri: Uri) {
         try {
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "image/*"
@@ -113,21 +101,22 @@ class SimpleGoogleOverlay(
                     putExtra(Intent.EXTRA_STREAM, uri)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                context.startActivity(Intent.createChooser(fallback, "Search image with Google").apply {
+                context.startActivity(Intent.createChooser(fallback, "Open with Google Lens").apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 })
             } catch (_: Throwable) {
-                Toast.makeText(context, "Image search app nahi mila", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Google Lens nahi mila", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
-    fun show(startOnNotes: Boolean = false) {
+    fun show(startOnNotes: Boolean) {
         if (isAdded) {
             expandFromEdge(startOnNotes)
             return
         }
+        lastTabIsNotes = startOnNotes
         val dm = context.resources.displayMetrics
         val winW = (dm.widthPixels * 0.90f).toInt()
         val winH = (dm.heightPixels * 0.56f).toInt()
@@ -154,7 +143,7 @@ class SimpleGoogleOverlay(
             clipToOutline = true
         }
 
-        // Header: Drag + Tabs + Lock + Minimize to edge + Close
+        // Header: Drag + Google/Notes Tabs + F▸ (Instant Right Dock) + Lock + Close
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -197,6 +186,7 @@ class SimpleGoogleOverlay(
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28f))
         }
         fun switchTab(notesActive: Boolean) {
+            lastTabIsNotes = notesActive
             googleSection?.visibility = if (notesActive) View.GONE else View.VISIBLE
             notesSection?.visibility = if (notesActive) View.VISIBLE else View.GONE
             tabGoogle.background = roundBg(if (notesActive) Color.parseColor("#1E293B") else Color.parseColor("#0B4FD6"), 8f)
@@ -209,6 +199,16 @@ class SimpleGoogleOverlay(
 
         val spacer = View(context).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
 
+        // F▸ button — instantly docks window to the right side edge!
+        val fDockBtn = TextView(context).apply {
+            text = "F▸"
+            setTextColor(Color.WHITE)
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#0284C7"), 8f)
+            layoutParams = LinearLayout.LayoutParams(dp(34f), dp(28f)).apply { marginEnd = dp(4f) }
+            setOnClickListener { collapseToEdge() }
+        }
         val lockBtn = TextView(context).apply {
             text = "🔓"
             textSize = 12f
@@ -216,15 +216,6 @@ class SimpleGoogleOverlay(
             background = roundBg(Color.parseColor("#334155"), 8f)
             layoutParams = LinearLayout.LayoutParams(dp(28f), dp(28f)).apply { marginEnd = dp(4f) }
             setOnClickListener { setOverlayLocked(true) }
-        }
-        val sideBtn = TextView(context).apply {
-            text = "▸"
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            gravity = Gravity.CENTER
-            background = roundBg(Color.parseColor("#334155"), 8f)
-            layoutParams = LinearLayout.LayoutParams(dp(28f), dp(28f)).apply { marginEnd = dp(4f) }
-            setOnClickListener { collapseToEdge() }
         }
         val closeBtn = TextView(context).apply {
             text = "✕"
@@ -240,8 +231,8 @@ class SimpleGoogleOverlay(
         header.addView(tabGoogle)
         header.addView(tabNotes)
         header.addView(spacer)
+        header.addView(fDockBtn)
         header.addView(lockBtn)
-        header.addView(sideBtn)
         header.addView(closeBtn)
 
         // Opacity slider row
@@ -287,7 +278,7 @@ class SimpleGoogleOverlay(
             setBackgroundColor(Color.parseColor("#F1F5F9"))
         }
         val input = EditText(context).apply {
-            hint = "Search or paste image..."
+            hint = "Search Google (All)..."
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.parseColor("#0F172A"))
             textSize = 13f
@@ -303,7 +294,7 @@ class SimpleGoogleOverlay(
                 for (i in 0 until clip.itemCount) {
                     val uri = clip.getItemAt(i).uri
                     if (uri != null) {
-                        attachCapturedImage(uri)
+                        openImageInGoogleLens(uri)
                         return@setOnReceiveContentListener null
                     }
                 }
@@ -312,16 +303,17 @@ class SimpleGoogleOverlay(
         }
         searchBox = input
 
-        val imgBtn = TextView(context).apply {
-            text = "Img"
+        // E button — direct Google Lens on current screen!
+        val lensBtn = TextView(context).apply {
+            text = "Lens"
             setTextColor(Color.WHITE)
             textSize = 11f
             gravity = Gravity.CENTER
             background = roundBg(Color.parseColor("#0284C7"), 8f)
-            layoutParams = LinearLayout.LayoutParams(dp(36f), dp(32f)).apply { marginEnd = dp(5f) }
+            layoutParams = LinearLayout.LayoutParams(dp(40f), dp(32f)).apply { marginEnd = dp(5f) }
             setOnClickListener {
                 collapseToEdge()
-                onRequestScreenImage?.invoke()
+                onRequestScreenLens?.invoke()
             }
         }
         val goBtn = TextView(context).apply {
@@ -339,22 +331,13 @@ class SimpleGoogleOverlay(
             ) { runSearch(input.text?.toString().orEmpty()); true } else false
         }
         searchRow.addView(input)
-        searchRow.addView(imgBtn)
+        searchRow.addView(lensBtn)
         searchRow.addView(goBtn)
-
-        val imgBanner = TextView(context).apply {
-            textSize = 11f
-            setTextColor(Color.parseColor("#0C4A6E"))
-            setBackgroundColor(Color.parseColor("#E0F2FE"))
-            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
-            visibility = View.GONE
-            setOnClickListener { pendingImageUri?.let { openImageInGoogle(it) } }
-        }
-        pastedImageBanner = imgBanner
 
         val wv = WebView(context).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             webViewClient = WebViewClient()
+            isLongClickable = true
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -364,11 +347,10 @@ class SimpleGoogleOverlay(
         }
         webView = wv
         gSec.addView(searchRow)
-        gSec.addView(imgBanner)
         gSec.addView(wv)
         googleSection = gSec
 
-        // === SOFT MUTED YELLOW NOTES SECTION (auto-saves to SavedNotes folder) ===
+        // === SOFT MUTED YELLOW NOTES SECTION ===
         val nSec = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#F1F4B5"))
@@ -440,7 +422,7 @@ class SimpleGoogleOverlay(
         switchTab(startOnNotes)
         root = container
 
-        // Slim side edge handle
+        // Ultra-slim muted side edge handle
         val eLp = WindowManager.LayoutParams(
             dp(22f), dp(38f), type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -460,11 +442,11 @@ class SimpleGoogleOverlay(
             }
             elevation = dp(4f).toFloat()
             visibility = View.GONE
-            setOnClickListener { expandFromEdge(false) }
+            setOnClickListener { expandFromEdge(lastTabIsNotes) }
         }
         edgeHandle = handle
 
-        // Unlock bubble (visible only when Google/Notes window is locked)
+        // Unlock bubble (visible only when window is locked)
         val uLp = WindowManager.LayoutParams(
             dp(34f), dp(34f), type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -508,6 +490,7 @@ class SimpleGoogleOverlay(
     }
 
     private fun expandFromEdge(openNotes: Boolean) {
+        lastTabIsNotes = openNotes
         edgeHandle?.visibility = View.GONE
         root?.visibility = View.VISIBLE
         if (isLocked) unlockBubble?.visibility = View.VISIBLE
@@ -531,7 +514,6 @@ class SimpleGoogleOverlay(
         val txt = notesBox?.text?.toString().orEmpty()
         if (txt.isNotBlank()) FloatingNotesStore.saveNote(context, currentNoteId, txt)
         currentNoteId = null
-        pendingImageUri = null
         isLocked = false
 
         webView?.let { wv ->
