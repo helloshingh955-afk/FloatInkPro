@@ -134,6 +134,8 @@ class FloatingInkService : Service() {
     private lateinit var uiBubble: LinearLayout
     private lateinit var uiBubbleLockBtn: TextView
     private lateinit var uiBubbleHideBtn: TextView
+    private var uiBubbleGoogleBtn: TextView? = null
+    private var simpleGoogle: SimpleGoogleOverlay? = null
     private lateinit var uiBubbleParams: WindowManager.LayoutParams
     private var isUiBubbleAdded = false
     private var hideHintShown = false
@@ -1899,7 +1901,7 @@ class FloatingInkService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (screenW - dp(78f)).coerceAtLeast(0)
+            x = (screenW - dp(116f)).coerceAtLeast(0)
             y = dp(76f)
         }
         clampUiBubblePosition()
@@ -1934,6 +1936,26 @@ class FloatingInkService : Service() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             elevation = dp(6f).toFloat()
+            uiBubbleGoogleBtn = TextView(this@FloatingInkService).apply {
+                text = "G"
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                layoutParams = LinearLayout.LayoutParams(dp(32f), dp(32f)).apply {
+                    marginEnd = dp(4f)
+                }
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#E60B4FD6"))
+                    setStroke(dp(1.4f), Color.parseColor("#93C5FD"))
+                }
+                setOnClickListener {
+                    if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this@FloatingInkService, wm)
+                    simpleGoogle?.toggle()
+                }
+            }
+            addView(uiBubbleGoogleBtn)
             addView(uiBubbleHideBtn)
             addView(uiBubbleLockBtn)
         }
@@ -2827,7 +2849,8 @@ class FloatingInkService : Service() {
             override fun onStop() {
                 if (capturedOnce.compareAndSet(false, true)) {
                     mainHandler.post {
-                        cleanupCaptureResources()
+                        simpleGoogle?.closeAndWipe()
+        cleanupCaptureResources()
                         restoreAfterCapture("Capture ruk gaya")
                     }
                 }
