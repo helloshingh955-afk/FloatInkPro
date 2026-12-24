@@ -289,8 +289,13 @@ class SimpleGoogleOverlay(
         }
     }
 
-    fun openOnly() {
+    fun openOnly(isNotes: Boolean = false) {
         showDockOnly(true, true, true, true)
+        if (isNotes) {
+            toggleNotes()
+        } else {
+            toggleGoogle()
+        }
     }
 
     fun closeAndWipe() {
