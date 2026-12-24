@@ -76,7 +76,8 @@ class SimpleGoogleOverlay(
             if (showNotes) dock.addView(makeSlimTab("N", "#E6F8FAFC", "#0F172A") { toggleNotes() })
             if (showLens) dock.addView(makeSlimTab("L", "#E6EA580C") {
                 closeAllPanels()
-                onRequestScreenLens()
+                Toast.makeText(context, "Capturing for Lens...", Toast.LENGTH_SHORT).show()
+                mainHandler.postDelayed({ onRequestScreenLens() }, 180)
             })
             if (showInk) dock.addView(makeSlimTab("X", "#E60F172A") {
                 closeAllPanels()
@@ -142,6 +143,16 @@ class SimpleGoogleOverlay(
                 setTextColor(Color.WHITE)
                 layoutParams = LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f)
             }
+            val appBtn = Button(context).apply {
+                text = "App"
+                textSize = 11f
+                setTextColor(Color.parseColor("#93C5FD"))
+                setBackgroundColor(Color.TRANSPARENT)
+                setOnClickListener {
+                    closeAllPanels()
+                    showDockOnly(true, true, true, true)
+                }
+            }
             val closeBtn = Button(context).apply {
                 text = "✕"
                 setTextColor(Color.WHITE)
@@ -149,6 +160,7 @@ class SimpleGoogleOverlay(
                 setOnClickListener { toggleGoogle() }
             }
             topBar.addView(title)
+            topBar.addView(appBtn)
             topBar.addView(closeBtn)
 
             val wv = WebView(context).apply {
@@ -206,6 +218,16 @@ class SimpleGoogleOverlay(
                 setTextColor(Color.WHITE)
                 layoutParams = LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f)
             }
+            val appBtn = Button(context).apply {
+                text = "App"
+                textSize = 11f
+                setTextColor(Color.parseColor("#93C5FD"))
+                setBackgroundColor(Color.TRANSPARENT)
+                setOnClickListener {
+                    closeAllPanels()
+                    showDockOnly(true, true, true, true)
+                }
+            }
             val closeBtn = Button(context).apply {
                 text = "✕"
                 setTextColor(Color.WHITE)
@@ -213,6 +235,7 @@ class SimpleGoogleOverlay(
                 setOnClickListener { toggleNotes() }
             }
             topBar.addView(title)
+            topBar.addView(appBtn)
             topBar.addView(closeBtn)
 
             val edit = EditText(context).apply {
