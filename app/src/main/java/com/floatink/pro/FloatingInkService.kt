@@ -273,7 +273,9 @@ class FloatingInkService : Service() {
                 applyPrefsLive()
             }
             ACTION_OPEN_NOTES -> {
-                if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this, wm)
+                if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this, wm) {
+                    beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH)
+                }
                 simpleGoogle?.openOnly(isNotes = true)
             }
             ACTION_OPEN_GOOGLE -> {
@@ -1956,7 +1958,9 @@ class FloatingInkService : Service() {
                     setStroke(dp(1.4f), Color.parseColor("#93C5FD"))
                 }
                 setOnClickListener {
-                    if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this@FloatingInkService, wm)
+                    if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this@FloatingInkService, wm) {
+                        beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH)
+                    }
                     simpleGoogle?.toggle()
                 }
             }
