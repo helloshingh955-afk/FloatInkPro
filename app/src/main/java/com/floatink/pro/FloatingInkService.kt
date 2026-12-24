@@ -274,7 +274,7 @@ class FloatingInkService : Service() {
             }
             ACTION_OPEN_NOTES -> {
                 if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this, wm) {
-                    beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH)
+                    beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
                 }
                 simpleGoogle?.openOnly(isNotes = true)
             }
@@ -1959,7 +1959,7 @@ class FloatingInkService : Service() {
                 }
                 setOnClickListener {
                     if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this@FloatingInkService, wm) {
-                        beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH)
+                        beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
                     }
                     simpleGoogle?.toggle()
                 }
@@ -2333,7 +2333,7 @@ class FloatingInkService : Service() {
         }
         val btnScreenSearch = makeSmallBtn("Screen", Color.parseColor("#0284C7"), Color.WHITE, padHDp = 6f, textSp = 10f).apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(24f), 0.95f).apply { marginEnd = dp(3f) }
-            setOnClickListener { beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN) }
+            setOnClickListener { beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN_SCREEN) }
         }
         val btnImgPage = makeSmallBtn("Upload", Color.parseColor("#334155"), Color.WHITE, padHDp = 6f, textSp = 10f).apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(24f), 0.95f).apply { marginEnd = dp(3f) }
