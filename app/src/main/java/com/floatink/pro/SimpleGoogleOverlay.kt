@@ -1,6 +1,8 @@
 package com.floatink.pro
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -22,15 +24,28 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import java.net.URLEncoder
 
-class SimpleGoogleOverlay(private val context: Context, private val wm: WindowManager) {
-
+class SimpleGoogleOverlay(
+    private val context: Context,
+    private val wm: WindowManager,
+    private val onRequestScreenImage: (() -> Unit)? = null
+) {
     private var root: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
+    private var edgeHandle: TextView? = null
+    private var edgeParams: WindowManager.LayoutParams? = null
+
     private var webView: WebView? = null
     private var searchBox: EditText? = null
-    private var isShown = false
+    private var notesBox: EditText? = null
+    private var googleSection: LinearLayout? = null
+    private var notesSection: LinearLayout? = null
+
+    private var isAdded = false
+    private var isCollapsedToEdge = false
+    private var currentNoteId: Long? = null
 
     private fun dp(v: Float): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, context.resources.displayMetrics).toInt()
@@ -42,67 +57,69 @@ class SimpleGoogleOverlay(private val context: Context, private val wm: WindowMa
             if (strokeDp > 0f) setStroke(dp(strokeDp), strokeColor)
         }
 
-    fun isVisible(): Boolean = isShown
+    fun isVisible(): Boolean = isAdded && !isCollapsedToEdge
 
-    fun toggle() {
-        if (isShown) closeAndWipe() else show()
+    fun toggle(startOnNotes: Boolean = false) {
+        if (!isAdded) {
+            show(startOnNotes)
+        } else if (isCollapsedToEdge) {
+            expandFromEdge(startOnNotes)
+        } else {
+            collapseToEdge()
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
-    fun show() {
-        if (isShown) return
+    fun show(startOnNotes: Boolean = false) {
+        if (isAdded) {
+            expandFromEdge(startOnNotes)
+            return
+        }
         val dm = context.resources.displayMetrics
         val winW = (dm.widthPixels * 0.90f).toInt()
-        val winH = (dm.heightPixels * 0.52f).toInt()
+        val winH = (dm.heightPixels * 0.56f).toInt()
 
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
 
         val lp = WindowManager.LayoutParams(
-            winW,
-            winH,
-            type,
+            winW, winH, type,
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(115f)
-            alpha = 0.95f
+            y = dp(90f)
+            alpha = 0.96f
         }
         params = lp
 
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(Color.parseColor("#FFFFFF"), 14f, Color.parseColor("#38BDF8"), 1.5f)
+            background = roundBg(Color.WHITE, 14f, Color.parseColor("#38BDF8"), 1.5f)
             elevation = dp(10f).toFloat()
             clipToOutline = true
         }
 
-        // Top drag + search + close row
+        // Top Header: Drag + Tabs (G / Note) + Minimize to Side + Close (wipe)
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8f), dp(6f), dp(8f), dp(4f))
+            setPadding(dp(8f), dp(6f), dp(8f), dp(5f))
             setBackgroundColor(Color.parseColor("#0F172A"))
         }
 
-        // Drag handle
         val drag = TextView(context).apply {
             text = "⋮"
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 18f
-            setPadding(dp(4f), 0, dp(6f), 0)
+            setPadding(dp(4f), 0, dp(8f), 0)
         }
         var dX = 0f; var dY = 0f; var sX = 0; var sY = 0
         drag.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    dX = ev.rawX; dY = ev.rawY
-                    sX = lp.x; sY = lp.y
-                    true
-                }
+                MotionEvent.ACTION_DOWN -> { dX = ev.rawX; dY = ev.rawY; sX = lp.x; sY = lp.y; true }
                 MotionEvent.ACTION_MOVE -> {
                     lp.x = sX + (ev.rawX - dX).toInt()
                     lp.y = (sY + (ev.rawY - dY).toInt()).coerceAtLeast(dp(24f))
@@ -113,58 +130,62 @@ class SimpleGoogleOverlay(private val context: Context, private val wm: WindowMa
             }
         }
 
-        val input = EditText(context).apply {
-            hint = "Search Google (All)..."
-            setHintTextColor(Color.parseColor("#64748B"))
-            setTextColor(Color.parseColor("#0F172A"))
-            textSize = 13f
-            isSingleLine = true
-            imeOptions = EditorInfo.IME_ACTION_SEARCH
-            background = roundBg(Color.WHITE, 8f)
-            setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
-            layoutParams = LinearLayout.LayoutParams(0, dp(32f), 1f).apply {
-                marginEnd = dp(6f)
-            }
-        }
-        searchBox = input
-
-        val goBtn = TextView(context).apply {
-            text = "Go"
-            setTextColor(Color.WHITE)
-            textSize = 12f
+        val tabGoogle = TextView(context).apply {
+            text = "Google"
+            textSize = 11.5f
             gravity = Gravity.CENTER
-            background = roundBg(Color.parseColor("#0B4FD6"), 8f)
-            layoutParams = LinearLayout.LayoutParams(dp(36f), dp(32f)).apply {
-                marginEnd = dp(6f)
-            }
-            setOnClickListener { runSearch(input.text?.toString().orEmpty()) }
+            setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28f)).apply { marginEnd = dp(5f) }
+        }
+        val tabNotes = TextView(context).apply {
+            text = "Notes"
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28f))
+        }
+
+        fun switchTab(notesActive: Boolean) {
+            googleSection?.visibility = if (notesActive) View.GONE else View.VISIBLE
+            notesSection?.visibility = if (notesActive) View.VISIBLE else View.GONE
+            tabGoogle.background = roundBg(if (notesActive) Color.parseColor("#1E293B") else Color.parseColor("#0B4FD6"), 8f)
+            tabGoogle.setTextColor(Color.WHITE)
+            tabNotes.background = roundBg(if (notesActive) Color.parseColor("#F59E0B") else Color.parseColor("#1E293B"), 8f)
+            tabNotes.setTextColor(if (notesActive) Color.parseColor("#0F172A") else Color.WHITE)
+        }
+        tabGoogle.setOnClickListener { switchTab(false) }
+        tabNotes.setOnClickListener { switchTab(true) }
+
+        val spacer = View(context).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
+
+        val sideBtn = TextView(context).apply {
+            text = "▸"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#334155"), 8f)
+            layoutParams = LinearLayout.LayoutParams(dp(30f), dp(28f)).apply { marginEnd = dp(5f) }
+            setOnClickListener { collapseToEdge() }
         }
 
         val closeBtn = TextView(context).apply {
             text = "✕"
             setTextColor(Color.WHITE)
-            textSize = 14f
+            textSize = 13f
             gravity = Gravity.CENTER
             background = roundBg(Color.parseColor("#DC2626"), 8f)
-            layoutParams = LinearLayout.LayoutParams(dp(32f), dp(32f))
+            layoutParams = LinearLayout.LayoutParams(dp(30f), dp(28f))
             setOnClickListener { closeAndWipe() }
         }
 
-        input.setOnEditorActionListener { _, actionId, event ->
-            if (actionId == EditorInfo.IME_ACTION_SEARCH ||
-                (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
-            ) {
-                runSearch(input.text?.toString().orEmpty())
-                true
-            } else false
-        }
-
         header.addView(drag)
-        header.addView(input)
-        header.addView(goBtn)
+        header.addView(tabGoogle)
+        header.addView(tabNotes)
+        header.addView(spacer)
+        header.addView(sideBtn)
         header.addView(closeBtn)
 
-        // Slim opacity slider row
+        // Slim Opacity slider row
         val opacityRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -172,14 +193,14 @@ class SimpleGoogleOverlay(private val context: Context, private val wm: WindowMa
             setBackgroundColor(Color.parseColor("#1E293B"))
         }
         val opLabel = TextView(context).apply {
-            text = "Opacity 95%"
+            text = "Opacity 96%"
             setTextColor(Color.parseColor("#E2E8F0"))
             textSize = 10.5f
             layoutParams = LinearLayout.LayoutParams(dp(74f), LinearLayout.LayoutParams.WRAP_CONTENT)
         }
         val opSlider = SeekBar(context).apply {
-            max = 80 // 20% to 100%
-            progress = 75
+            max = 80
+            progress = 76
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, p: Int, fromUser: Boolean) {
@@ -195,42 +216,203 @@ class SimpleGoogleOverlay(private val context: Context, private val wm: WindowMa
         opacityRow.addView(opLabel)
         opacityRow.addView(opSlider)
 
-        // Minimal clean WebView (All/Web section only, no AI)
+        // === GOOGLE SECTION (All/Web only, keeps history until service closes) ===
+        val gSec = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val searchRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
+            setBackgroundColor(Color.parseColor("#F1F5F9"))
+        }
+        val input = EditText(context).apply {
+            hint = "Search Google (All)..."
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.parseColor("#0F172A"))
+            textSize = 13f
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            background = roundBg(Color.WHITE, 8f, Color.parseColor("#CBD5E1"), 1f)
+            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+            layoutParams = LinearLayout.LayoutParams(0, dp(32f), 1f).apply { marginEnd = dp(5f) }
+        }
+        searchBox = input
+
+        val imgBtn = TextView(context).apply {
+            text = "Img"
+            setTextColor(Color.WHITE)
+            textSize = 11f
+            gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#0284C7"), 8f)
+            layoutParams = LinearLayout.LayoutParams(dp(36f), dp(32f)).apply { marginEnd = dp(5f) }
+            setOnClickListener {
+                collapseToEdge()
+                onRequestScreenImage?.invoke()
+            }
+        }
+        val goBtn = TextView(context).apply {
+            text = "Go"
+            setTextColor(Color.WHITE)
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#0B4FD6"), 8f)
+            layoutParams = LinearLayout.LayoutParams(dp(34f), dp(32f))
+            setOnClickListener { runSearch(input.text?.toString().orEmpty()) }
+        }
+        input.setOnEditorActionListener { _, actionId, event ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH ||
+                (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+            ) { runSearch(input.text?.toString().orEmpty()); true } else false
+        }
+        searchRow.addView(input)
+        searchRow.addView(imgBtn)
+        searchRow.addView(goBtn)
+
         val wv = WebView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             webViewClient = WebViewClient()
             settings.apply {
                 javaScriptEnabled = true
-                domStorageEnabled = false
-                cacheMode = WebSettings.LOAD_NO_CACHE
-                saveFormData = false
+                domStorageEnabled = true
+                cacheMode = WebSettings.LOAD_DEFAULT
             }
             loadUrl("https://www.google.com/webhp?udm=14")
         }
         webView = wv
+        gSec.addView(searchRow)
+        gSec.addView(wv)
+        googleSection = gSec
+
+        // === FLOATING NOTES SECTION (Yellow card + Copy All + Auto-Save) ===
+        val nSec = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#FEF08A"))
+            setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val noteActions = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(6f))
+        }
+        val noteTitle = TextView(context).apply {
+            text = "Quick Floating Note"
+            setTextColor(Color.parseColor("#422006"))
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val copyAllBtn = TextView(context).apply {
+            text = "Copy All"
+            setTextColor(Color.WHITE)
+            textSize = 11f
+            gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#0F172A"), 8f)
+            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28f)).apply { marginEnd = dp(5f) }
+            setOnClickListener {
+                val txt = notesBox?.text?.toString().orEmpty()
+                if (txt.isNotEmpty()) {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("FloatInk Note", txt))
+                    Toast.makeText(context, "Copied all text!", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        val saveBtn = TextView(context).apply {
+            text = "Save"
+            setTextColor(Color.WHITE)
+            textSize = 11f
+            gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#16A34A"), 8f)
+            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28f))
+            setOnClickListener {
+                val txt = notesBox?.text?.toString().orEmpty()
+                if (txt.isNotBlank()) {
+                    val saved = FloatingNotesStore.saveOrUpdate(context, currentNoteId, txt)
+                    currentNoteId = saved.id
+                    Toast.makeText(context, "Saved to App Notes ✓", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        noteActions.addView(noteTitle)
+        noteActions.addView(copyAllBtn)
+        noteActions.addView(saveBtn)
+
+        val nBox = EditText(context).apply {
+            hint = "Type or paste notes here..."
+            setHintTextColor(Color.parseColor("#854D0E"))
+            setTextColor(Color.parseColor("#1C1917"))
+            textSize = 14f
+            gravity = Gravity.TOP or Gravity.START
+            background = roundBg(Color.parseColor("#FEF9C3"), 10f, Color.parseColor("#EAB308"), 1f)
+            setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        notesBox = nBox
+        nSec.addView(noteActions)
+        nSec.addView(nBox)
+        notesSection = nSec
 
         container.addView(header)
         container.addView(opacityRow)
-        container.addView(wv)
+        container.addView(gSec)
+        container.addView(nSec)
 
+        switchTab(startOnNotes)
         root = container
+
+        // Compact side edge handle (like the bulb tab in screenshot)
+        val eLp = WindowManager.LayoutParams(
+            dp(28f), dp(44f), type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.END
+            y = dp(180f)
+        }
+        val handle = TextView(context).apply {
+            text = "💡"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#FEF08A"), 10f, Color.parseColor("#CA8A04"), 1.2f)
+            elevation = dp(6f).toFloat()
+            visibility = View.GONE
+            setOnClickListener { expandFromEdge(false) }
+        }
+        edgeParams = eLp
+        edgeHandle = handle
+
         try {
             wm.addView(container, lp)
-            isShown = true
+            wm.addView(handle, eLp)
+            isAdded = true
+            isCollapsedToEdge = false
         } catch (_: Throwable) {
-            isShown = false
+            isAdded = false
         }
+    }
+
+    private fun collapseToEdge() {
+        root?.visibility = View.GONE
+        edgeHandle?.visibility = View.VISIBLE
+        isCollapsedToEdge = true
+    }
+
+    private fun expandFromEdge(openNotes: Boolean) {
+        edgeHandle?.visibility = View.GONE
+        root?.visibility = View.VISIBLE
+        googleSection?.visibility = if (openNotes) View.GONE else View.VISIBLE
+        notesSection?.visibility = if (openNotes) View.VISIBLE else View.GONE
+        isCollapsedToEdge = false
     }
 
     private fun runSearch(raw: String) {
         val q = raw.trim()
         if (q.isEmpty()) return
         val enc = URLEncoder.encode(q, "UTF-8")
-        // udm=14 forces Google "All/Web" results without AI Overview
         webView?.loadUrl("https://www.google.com/search?udm=14&q=$enc")
         try {
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
@@ -239,8 +421,12 @@ class SimpleGoogleOverlay(private val context: Context, private val wm: WindowMa
     }
 
     fun closeAndWipe() {
-        val wv = webView
-        if (wv != null) {
+        // Save non-empty note draft before wiping session
+        val txt = notesBox?.text?.toString().orEmpty()
+        if (txt.isNotBlank()) FloatingNotesStore.saveOrUpdate(context, currentNoteId, txt)
+        currentNoteId = null
+
+        webView?.let { wv ->
             try {
                 wv.stopLoading()
                 wv.loadUrl("about:blank")
@@ -257,13 +443,13 @@ class SimpleGoogleOverlay(private val context: Context, private val wm: WindowMa
             cm.flush()
         } catch (_: Throwable) {}
         webView = null
-        searchBox?.setText("")
         searchBox = null
-        root?.let {
-            try { wm.removeView(it) } catch (_: Throwable) {}
-        }
+        notesBox = null
+        root?.let { try { wm.removeView(it) } catch (_: Throwable) {} }
+        edgeHandle?.let { try { wm.removeView(it) } catch (_: Throwable) {} }
         root = null
-        params = null
-        isShown = false
+        edgeHandle = null
+        isAdded = false
+        isCollapsedToEdge = false
     }
 }
