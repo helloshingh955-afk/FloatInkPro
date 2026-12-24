@@ -85,7 +85,7 @@ class SimpleGoogleOverlay(
         fun addTab(label: String, bgHex: String, textHex: String, onClick: () -> Unit) {
             val tv = TextView(context).apply {
                 text = label
-                textSize = 11.5f
+                textSize = 9.5f
                 setTextColor(Color.parseColor(textHex))
                 gravity = Gravity.CENTER
                 isClickable = true
@@ -93,12 +93,12 @@ class SimpleGoogleOverlay(
                 background = GradientDrawable().apply {
                     setColor(Color.parseColor(bgHex))
                     cornerRadii = floatArrayOf(
-                        dp(8f).toFloat(), dp(8f).toFloat(), 0f, 0f,
-                        0f, 0f, dp(8f).toFloat(), dp(8f).toFloat()
+                        dp(5f).toFloat(), dp(5f).toFloat(), 0f, 0f,
+                        0f, 0f, dp(5f).toFloat(), dp(5f).toFloat()
                     )
                     setStroke(dp(1f), Color.parseColor("#64748B"))
                 }
-                layoutParams = LinearLayout.LayoutParams(dp(28f), dp(36f)).apply { bottomMargin = dp(4f) }
+                layoutParams = LinearLayout.LayoutParams(dp(15f), dp(36f)).apply { bottomMargin = dp(4f) }
                 setOnClickListener { onClick() }
             }
             dock.addView(tv)
