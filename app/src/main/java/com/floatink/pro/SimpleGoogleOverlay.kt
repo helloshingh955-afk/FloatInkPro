@@ -288,4 +288,19 @@ class SimpleGoogleOverlay(
             }
         }
     }
+
+    fun openOnly() {
+        showDockOnly(true, true, true, true)
+    }
+
+    fun closeAndWipe() {
+        mainHandler.post {
+            try {
+                webView?.loadUrl("about:blank")
+                webView?.clearHistory()
+            } catch (_: Throwable) {}
+            closeAllPanels()
+            hideDock()
+        }
+    }
 }
