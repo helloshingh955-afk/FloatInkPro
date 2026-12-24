@@ -234,6 +234,24 @@ class FloatingInkService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            // v6.0: Show only right-side 15dp slim dock (G, N, L, X) on start
+            if (simpleGoogle == null) {
+                simpleGoogle = SimpleGoogleOverlay(
+                    this,
+                    wm,
+                    onToggleInk = {
+                        try {
+                            barContainer.visibility = if (barContainer.visibility == View.VISIBLE) View.INVISIBLE else View.VISIBLE
+                        } catch (_: Throwable) {}
+                    },
+                    onRequestScreenLens = {
+                        beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
+                    }
+                )
+            }
+            simpleGoogle?.showDockOnly(true, true, true, true)
+        }, 400)
         isRunning = true
         prefs = getSharedPreferences("floatink_prefs", MODE_PRIVATE)
         loadPrefs()
@@ -273,9 +291,20 @@ class FloatingInkService : Service() {
                 applyPrefsLive()
             }
             ACTION_OPEN_NOTES -> {
-                if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this, wm) {
-                    beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
-                }
+                if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this, wm,
+                    onToggleInk = {
+                        try {
+                            if (barContainer.visibility == View.VISIBLE) {
+                                barContainer.visibility = View.INVISIBLE
+                            } else {
+                                barContainer.visibility = View.VISIBLE
+                            }
+                        } catch (_: Throwable) {}
+                    },
+                    onRequestScreenLens = {
+                        beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
+                    }
+                )
                 simpleGoogle?.openOnly(isNotes = true)
             }
             ACTION_OPEN_GOOGLE -> {
@@ -1958,9 +1987,20 @@ class FloatingInkService : Service() {
                     setStroke(dp(1.4f), Color.parseColor("#93C5FD"))
                 }
                 setOnClickListener {
-                    if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this@FloatingInkService, wm) {
+                    if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this@FloatingInkService, wm,
+                    onToggleInk = {
+                        try {
+                            if (barContainer.visibility == View.VISIBLE) {
+                                barContainer.visibility = View.INVISIBLE
+                            } else {
+                                barContainer.visibility = View.VISIBLE
+                            }
+                        } catch (_: Throwable) {}
+                    },
+                    onRequestScreenLens = {
                         beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
                     }
+                )
                     simpleGoogle?.toggle()
                 }
             }
@@ -2948,9 +2988,20 @@ class FloatingInkService : Service() {
                                 lastGoogleImageUri = tempUri
                                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                                     try {
-                                        if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this@FloatingInkService, wm) {
-                                            beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
-                                        }
+                                        if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this@FloatingInkService, wm,
+                    onToggleInk = {
+                        try {
+                            if (barContainer.visibility == View.VISIBLE) {
+                                barContainer.visibility = View.INVISIBLE
+                            } else {
+                                barContainer.visibility = View.VISIBLE
+                            }
+                        } catch (_: Throwable) {}
+                    },
+                    onRequestScreenLens = {
+                        beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
+                    }
+                )
                                         simpleGoogle?.openImageInGoogleLens(tempUri)
                                     } catch (e: Throwable) {
                                         showToast("Lens launch fail: ${e.message}")
@@ -3040,9 +3091,20 @@ class FloatingInkService : Service() {
                                 lastGoogleImageUri = tempUri
                                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                                     try {
-                                        if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this@FloatingInkService, wm) {
-                                            beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
-                                        }
+                                        if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this@FloatingInkService, wm,
+                    onToggleInk = {
+                        try {
+                            if (barContainer.visibility == View.VISIBLE) {
+                                barContainer.visibility = View.INVISIBLE
+                            } else {
+                                barContainer.visibility = View.VISIBLE
+                            }
+                        } catch (_: Throwable) {}
+                    },
+                    onRequestScreenLens = {
+                        beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
+                    }
+                )
                                         simpleGoogle?.openImageInGoogleLens(tempUri)
                                     } catch (e: Throwable) {
                                         showToast("Lens launch fail: ${e.message}")
