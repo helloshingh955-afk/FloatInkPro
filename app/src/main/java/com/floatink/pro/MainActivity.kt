@@ -452,7 +452,7 @@ class MainActivity : Activity() {
 
     private fun buildDefaultsCard(): LinearLayout {
         val card = makeCard()
-        card.addView(makeSectionTitle("PEN, SHEET & WINDOW DEFAULTS"))
+        card.addView(makeSectionTitle("(Hidden Defaults)"))
 
         // 3 Color Slots Row
         val colorRow = LinearLayout(this).apply {

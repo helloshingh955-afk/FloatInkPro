@@ -208,12 +208,12 @@ class SimpleGoogleOverlay(
         val spacer = View(context).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
 
         val fDockBtn = TextView(context).apply {
-            text = "F▸"
+            text = " F "
             setTextColor(Color.WHITE)
             textSize = 11.5f
             gravity = Gravity.CENTER
-            background = roundBg(Color.parseColor("#0284C7"), 8f)
-            layoutParams = LinearLayout.LayoutParams(dp(34f), dp(28f)).apply { marginEnd = dp(4f) }
+            background = roundBg(Color.parseColor("#EA580C"), 10f)
+            layoutParams = LinearLayout.LayoutParams(dp(42f), dp(30f)).apply { marginEnd = dp(6f) }
             setOnClickListener { collapseToEdge() }
         }
         val lockBtn = TextView(context).apply {
@@ -314,7 +314,7 @@ class SimpleGoogleOverlay(
             setTextColor(Color.WHITE)
             textSize = 11f
             gravity = Gravity.CENTER
-            background = roundBg(Color.parseColor("#0284C7"), 8f)
+            background = roundBg(Color.parseColor("#EA580C"), 10f)
             layoutParams = LinearLayout.LayoutParams(dp(40f), dp(32f)).apply { marginEnd = dp(5f) }
             setOnClickListener {
                 collapseToEdge()
