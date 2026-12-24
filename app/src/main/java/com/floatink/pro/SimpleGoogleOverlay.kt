@@ -155,27 +155,38 @@ class SimpleGoogleOverlay(
     }
 
     fun openImageInGoogleLens(uri: Uri) {
-        try {
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "image/*"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                setPackage("com.google.android.googlequicksearchbox")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            context.startActivity(intent)
-        } catch (_: Throwable) {
+        val packages = listOf(
+            "com.google.ar.lens",
+            "com.google.android.googlequicksearchbox"
+        )
+        for (pkg in packages) {
             try {
-                val fallback = Intent(Intent.ACTION_SEND).apply {
+                context.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Throwable) {}
+            try {
+                val intent = Intent(Intent.ACTION_SEND).apply {
                     type = "image/*"
                     putExtra(Intent.EXTRA_STREAM, uri)
+                    clipData = ClipData.newRawUri("lens_img", uri)
+                    setPackage(pkg)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                context.startActivity(Intent.createChooser(fallback, "Open with Google Lens").apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                })
-            } catch (_: Throwable) {
-                Toast.makeText(context, "Google Lens nahi mila", Toast.LENGTH_SHORT).show()
+                context.startActivity(intent)
+                return
+            } catch (_: Throwable) {}
+        }
+        try {
+            val fallback = Intent(Intent.ACTION_SEND).apply {
+                type = "image/*"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri("lens_img", uri)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
+            context.startActivity(Intent.createChooser(fallback, "Open with Google Lens").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            })
+        } catch (e: Throwable) {
+            Toast.makeText(context, "Lens error: ${e.message}", Toast.LENGTH_SHORT).show()
         }
     }
 

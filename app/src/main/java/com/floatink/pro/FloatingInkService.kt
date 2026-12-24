@@ -2946,10 +2946,16 @@ class FloatingInkService : Service() {
                             if (tempUri != null) {
                                 pendingGoogleImageUri = tempUri
                                 lastGoogleImageUri = tempUri
-                                if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this, wm) {
-                                    beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
+                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    try {
+                                        if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this@FloatingInkService, wm) {
+                                            beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
+                                        }
+                                        simpleGoogle?.openImageInGoogleLens(tempUri)
+                                    } catch (e: Throwable) {
+                                        showToast("Lens launch fail: ${e.message}")
+                                    }
                                 }
-                                simpleGoogle?.openImageInGoogleLens(tempUri)
                             } else {
                                 showToast("Screen image cache nahi ho payi")
                             }
@@ -3032,10 +3038,16 @@ class FloatingInkService : Service() {
                             if (tempUri != null) {
                                 pendingGoogleImageUri = tempUri
                                 lastGoogleImageUri = tempUri
-                                if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this, wm) {
-                                    beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
+                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    try {
+                                        if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this@FloatingInkService, wm) {
+                                            beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
+                                        }
+                                        simpleGoogle?.openImageInGoogleLens(tempUri)
+                                    } catch (e: Throwable) {
+                                        showToast("Lens launch fail: ${e.message}")
+                                    }
                                 }
-                                simpleGoogle?.openImageInGoogleLens(tempUri)
                             }
                         }
                     }
