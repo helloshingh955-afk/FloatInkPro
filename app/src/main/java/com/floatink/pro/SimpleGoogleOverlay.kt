@@ -39,8 +39,8 @@ class SimpleGoogleOverlay(
 ) {
     private var root: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
-    private var edgeHandle: TextView? = null
-    private var edgeParams: WindowManager.LayoutParams? = null
+    private var dockContainer: LinearLayout? = null
+    private var dockParams: WindowManager.LayoutParams? = null
     private var unlockBubble: TextView? = null
 
     private var webView: WebView? = null
@@ -77,6 +77,67 @@ class SimpleGoogleOverlay(
         lastTabIsNotes = isNotes
         if (!isAdded) show(isNotes)
         else expandFromEdge(isNotes)
+    }
+
+    fun refreshDock() {
+        val dock = dockContainer ?: return
+        dock.removeAllViews()
+        fun addTab(label: String, bgHex: String, textHex: String, onClick: () -> Unit) {
+            val tv = TextView(context).apply {
+                text = label
+                textSize = 11.5f
+                setTextColor(Color.parseColor(textHex))
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = false
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(bgHex))
+                    cornerRadii = floatArrayOf(
+                        dp(8f).toFloat(), dp(8f).toFloat(), 0f, 0f,
+                        0f, 0f, dp(8f).toFloat(), dp(8f).toFloat()
+                    )
+                    setStroke(dp(1f), Color.parseColor("#64748B"))
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(28f), dp(36f)).apply { bottomMargin = dp(4f) }
+                setOnClickListener { onClick() }
+            }
+            dock.addView(tv)
+        }
+
+        if (FloatConfig.isGoogleOn(context)) {
+            addTab("G", "#0B4FD6", "#FFFFFF") { expandFromEdge(false) }
+        }
+        if (FloatConfig.isNotesOn(context)) {
+            addTab("N", "#F1F4B5", "#1C1917") { expandFromEdge(true) }
+        }
+        if (FloatConfig.isLensOn(context)) {
+            addTab("L", "#EA580C", "#FFFFFF") { triggerScreenLens() }
+        }
+        if (FloatConfig.isInkOn(context)) {
+            addTab("X", "#0F172A", "#FFFFFF") {
+                val intent = Intent(context, FloatingInkService::class.java)
+                try { context.startService(intent) } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    private fun triggerScreenLens() {
+        val wasVisible = isVisible()
+        if (wasVisible) collapseToEdge()
+        if (onRequestScreenLens != null) {
+            onRequestScreenLens.invoke()
+        } else {
+            // Direct fallback to Google Lens / Search Screen
+            try {
+                val intent = Intent("android.intent.action.VOICE_COMMAND").apply {
+                    setPackage("com.google.android.googlequicksearchbox")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            } catch (_: Throwable) {
+                Toast.makeText(context, "Google Lens ready karein", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun setOverlayLocked(lock: Boolean) {
@@ -121,6 +182,7 @@ class SimpleGoogleOverlay(
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     fun show(startOnNotes: Boolean) {
         if (isAdded) {
+            refreshDock()
             expandFromEdge(startOnNotes)
             return
         }
@@ -151,7 +213,7 @@ class SimpleGoogleOverlay(
             clipToOutline = true
         }
 
-        // Header: Drag + Google/Notes Tabs + F▸ (Instant Right Dock) + Lock + Close
+        // Header: Drag + Google/Notes Tabs + Center Orange F + Lock + Close
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -210,7 +272,7 @@ class SimpleGoogleOverlay(
         val fDockBtn = TextView(context).apply {
             text = " F "
             setTextColor(Color.WHITE)
-            textSize = 11.5f
+            textSize = 12f
             gravity = Gravity.CENTER
             background = roundBg(Color.parseColor("#EA580C"), 10f)
             layoutParams = LinearLayout.LayoutParams(dp(42f), dp(30f)).apply { marginEnd = dp(6f) }
@@ -309,18 +371,29 @@ class SimpleGoogleOverlay(
         }
         searchBox = input
 
-        val lensBtn = TextView(context).apply {
-            text = "Lens"
+        // Copy ONLY selected words/line from WebView
+        val copySelBtn = TextView(context).apply {
+            text = "Copy"
             setTextColor(Color.WHITE)
             textSize = 11f
             gravity = Gravity.CENTER
-            background = roundBg(Color.parseColor("#EA580C"), 10f)
-            layoutParams = LinearLayout.LayoutParams(dp(40f), dp(32f)).apply { marginEnd = dp(5f) }
+            background = roundBg(Color.parseColor("#0F766E"), 8f)
+            layoutParams = LinearLayout.LayoutParams(dp(42f), dp(32f)).apply { marginEnd = dp(5f) }
             setOnClickListener {
-                collapseToEdge()
-                onRequestScreenLens?.invoke()
+                webView?.evaluateJavascript("(function(){return window.getSelection().toString();})()") { raw ->
+                    val cleaned = raw?.trim()?.removePrefix("\"")?.removeSuffix("\"")
+                        ?.replace("\\n", "\n")?.replace("\\\"", "\"").orEmpty()
+                    if (cleaned.isNotBlank() && cleaned != "null") {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("Selected Text", cleaned))
+                        Toast.makeText(context, "Copied selected text!", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(context, "Pehle word/line long-press karke select karein", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         }
+
         val goBtn = TextView(context).apply {
             text = "Go"
             setTextColor(Color.WHITE)
@@ -336,13 +409,23 @@ class SimpleGoogleOverlay(
             ) { runSearch(input.text?.toString().orEmpty()); true } else false
         }
         searchRow.addView(input)
-        searchRow.addView(lensBtn)
+        searchRow.addView(copySelBtn)
         searchRow.addView(goBtn)
 
         val wv = WebView(context).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-            webViewClient = WebViewClient()
             isLongClickable = true
+            setOnLongClickListener { false }
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    // Force allow text selection on all elements
+                    view?.evaluateJavascript(
+                        "(function(){var s=document.createElement('style');s.innerHTML='*{-webkit-user-select:text!important;user-select:text!important;}';document.head.appendChild(s);})();",
+                        null
+                    )
+                }
+            }
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -355,7 +438,7 @@ class SimpleGoogleOverlay(
         gSec.addView(wv)
         googleSection = gSec
 
-        // Notes Section
+        // Soft Muted Yellow Notes Section
         val nSec = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#F1F4B5"))
@@ -427,56 +510,43 @@ class SimpleGoogleOverlay(
         switchTab(startOnNotes)
         root = container
 
-        val eLp = WindowManager.LayoutParams(
-            dp(26f), dp(42f), type,
+        // Right-side dynamic 4-tab dock (shows ONLY enabled windows)
+        val dLp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
-            y = dp(160f)
+            y = dp(150f)
         }
-        edgeParams = eLp
-
-        val handle = TextView(context).apply {
-            text = "💡"
-            textSize = 12f
-            gravity = Gravity.CENTER
-            isClickable = true
-            isFocusable = false
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F1F4B5"))
-                cornerRadii = floatArrayOf(dp(10f).toFloat(), dp(10f).toFloat(), 0f, 0f, 0f, 0f, dp(10f).toFloat(), dp(10f).toFloat())
-                setStroke(dp(1.2f), Color.parseColor("#B4BA64"))
-            }
+        dockParams = dLp
+        val dock = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
             elevation = dp(10f).toFloat()
             visibility = View.GONE
-            var hDownY = 0f
-            var hStartY = 0
-            var hMoved = false
+            var hDownY = 0f; var hStartY = 0; var hMoved = false
             setOnTouchListener { v, ev ->
                 when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        hDownY = ev.rawY; hStartY = eLp.y; hMoved = false; true
-                    }
+                    MotionEvent.ACTION_DOWN -> { hDownY = ev.rawY; hStartY = dLp.y; hMoved = false; false }
                     MotionEvent.ACTION_MOVE -> {
                         val dy = ev.rawY - hDownY
-                        if (abs(dy) > dp(6f)) hMoved = true
-                        if (hMoved) {
-                            eLp.y = (hStartY + dy.toInt()).coerceAtLeast(dp(40f))
-                            try { wm.updateViewLayout(v, eLp) } catch (_: Throwable) {}
-                        }
-                        true
+                        if (abs(dy) > dp(10f)) {
+                            hMoved = true
+                            dLp.y = (hStartY + dy.toInt()).coerceAtLeast(dp(40f))
+                            try { wm.updateViewLayout(v, dLp) } catch (_: Throwable) {}
+                            true
+                        } else false
                     }
-                    MotionEvent.ACTION_UP -> {
-                        if (!hMoved) v.post { expandFromEdge(lastTabIsNotes) }
-                        true
-                    }
-                    else -> false
+                    else -> hMoved
                 }
             }
         }
-        edgeHandle = handle
+        dockContainer = dock
+        refreshDock()
 
+        // Unlock bubble (visible only when window is locked)
         val uLp = WindowManager.LayoutParams(
             dp(34f), dp(34f), type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -503,7 +573,7 @@ class SimpleGoogleOverlay(
 
         try {
             wm.addView(container, lp)
-            wm.addView(handle, eLp)
+            wm.addView(dock, dLp)
             wm.addView(uBubble, uLp)
             isAdded = true
             isCollapsedToEdge = false
@@ -515,13 +585,14 @@ class SimpleGoogleOverlay(
     private fun collapseToEdge() {
         root?.visibility = View.GONE
         unlockBubble?.visibility = View.GONE
-        edgeHandle?.visibility = View.VISIBLE
+        refreshDock()
+        dockContainer?.visibility = View.VISIBLE
         isCollapsedToEdge = true
     }
 
     private fun expandFromEdge(openNotes: Boolean) {
         lastTabIsNotes = openNotes
-        edgeHandle?.visibility = View.GONE
+        dockContainer?.visibility = View.GONE
         root?.visibility = View.VISIBLE
         if (isLocked) unlockBubble?.visibility = View.VISIBLE
         googleSection?.visibility = if (openNotes) View.GONE else View.VISIBLE
@@ -566,10 +637,10 @@ class SimpleGoogleOverlay(
         searchBox = null
         notesBox = null
         root?.let { try { wm.removeView(it) } catch (_: Throwable) {} }
-        edgeHandle?.let { try { wm.removeView(it) } catch (_: Throwable) {} }
+        dockContainer?.let { try { wm.removeView(it) } catch (_: Throwable) {} }
         unlockBubble?.let { try { wm.removeView(it) } catch (_: Throwable) {} }
         root = null
-        edgeHandle = null
+        dockContainer = null
         unlockBubble = null
         isAdded = false
         isCollapsedToEdge = false
