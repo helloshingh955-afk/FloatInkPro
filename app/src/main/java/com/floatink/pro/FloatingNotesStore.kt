@@ -57,15 +57,13 @@ object FloatingNotesStore {
     fun moveToBin(ctx: Context, id: String): Boolean {
         val src = File(notesDir(ctx), "$id.txt")
         if (!src.exists()) return false
-        val dst = File(binDir(ctx), "$id.txt")
-        return src.renameTo(dst)
+        return src.renameTo(File(binDir(ctx), "$id.txt"))
     }
 
     fun restoreFromBin(ctx: Context, id: String): Boolean {
         val src = File(binDir(ctx), "$id.txt")
         if (!src.exists()) return false
-        val dst = File(notesDir(ctx), "$id.txt")
-        return src.renameTo(dst)
+        return src.renameTo(File(notesDir(ctx), "$id.txt"))
     }
 
     fun deletePermanently(ctx: Context, id: String): Boolean {

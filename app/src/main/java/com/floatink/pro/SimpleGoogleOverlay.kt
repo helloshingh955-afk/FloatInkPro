@@ -30,6 +30,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import java.net.URLEncoder
+import kotlin.math.abs
 
 class SimpleGoogleOverlay(
     private val context: Context,
@@ -39,6 +40,7 @@ class SimpleGoogleOverlay(
     private var root: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
     private var edgeHandle: TextView? = null
+    private var edgeParams: WindowManager.LayoutParams? = null
     private var unlockBubble: TextView? = null
 
     private var webView: WebView? = null
@@ -205,7 +207,6 @@ class SimpleGoogleOverlay(
 
         val spacer = View(context).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
 
-        // F▸ button — instantly docks window to the right side edge!
         val fDockBtn = TextView(context).apply {
             text = "F▸"
             setTextColor(Color.WHITE)
@@ -241,7 +242,6 @@ class SimpleGoogleOverlay(
         header.addView(lockBtn)
         header.addView(closeBtn)
 
-        // Opacity slider row
         val opacityRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -272,7 +272,7 @@ class SimpleGoogleOverlay(
         opacityRow.addView(opLabel)
         opacityRow.addView(opSlider)
 
-        // === GOOGLE SECTION ===
+        // Google Section
         val gSec = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -309,7 +309,6 @@ class SimpleGoogleOverlay(
         }
         searchBox = input
 
-        // E button — direct Google Lens on current screen!
         val lensBtn = TextView(context).apply {
             text = "Lens"
             setTextColor(Color.WHITE)
@@ -356,7 +355,7 @@ class SimpleGoogleOverlay(
         gSec.addView(wv)
         googleSection = gSec
 
-        // === SOFT MUTED YELLOW NOTES SECTION ===
+        // Notes Section
         val nSec = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#F1F4B5"))
@@ -428,31 +427,56 @@ class SimpleGoogleOverlay(
         switchTab(startOnNotes)
         root = container
 
-        // Ultra-slim muted side edge handle
         val eLp = WindowManager.LayoutParams(
-            dp(22f), dp(38f), type,
+            dp(26f), dp(42f), type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
             y = dp(160f)
         }
+        edgeParams = eLp
+
         val handle = TextView(context).apply {
             text = "💡"
-            textSize = 11f
+            textSize = 12f
             gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = false
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E6F1F4B5"))
-                cornerRadii = floatArrayOf(dp(8f).toFloat(), dp(8f).toFloat(), 0f, 0f, 0f, 0f, dp(8f).toFloat(), dp(8f).toFloat())
-                setStroke(dp(1f), Color.parseColor("#C7CD7D"))
+                setColor(Color.parseColor("#F1F4B5"))
+                cornerRadii = floatArrayOf(dp(10f).toFloat(), dp(10f).toFloat(), 0f, 0f, 0f, 0f, dp(10f).toFloat(), dp(10f).toFloat())
+                setStroke(dp(1.2f), Color.parseColor("#B4BA64"))
             }
-            elevation = dp(4f).toFloat()
+            elevation = dp(10f).toFloat()
             visibility = View.GONE
-            setOnClickListener { expandFromEdge(lastTabIsNotes) }
+            var hDownY = 0f
+            var hStartY = 0
+            var hMoved = false
+            setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        hDownY = ev.rawY; hStartY = eLp.y; hMoved = false; true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dy = ev.rawY - hDownY
+                        if (abs(dy) > dp(6f)) hMoved = true
+                        if (hMoved) {
+                            eLp.y = (hStartY + dy.toInt()).coerceAtLeast(dp(40f))
+                            try { wm.updateViewLayout(v, eLp) } catch (_: Throwable) {}
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (!hMoved) v.post { expandFromEdge(lastTabIsNotes) }
+                        true
+                    }
+                    else -> false
+                }
+            }
         }
         edgeHandle = handle
 
-        // Unlock bubble (visible only when window is locked)
         val uLp = WindowManager.LayoutParams(
             dp(34f), dp(34f), type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
