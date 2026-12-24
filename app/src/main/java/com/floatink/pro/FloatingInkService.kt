@@ -85,6 +85,7 @@ class FloatingInkService : Service() {
         const val ACTION_STOP = "com.floatink.pro.STOP"
         const val ACTION_APPLY_PREFS = "com.floatink.pro.APPLY_PREFS"
         const val ACTION_OPEN_GOOGLE = "com.floatink.pro.OPEN_GOOGLE"
+        const val ACTION_OPEN_NOTES = "com.floatink.pro.OPEN_NOTES"
         const val ACTION_RESET_BOARD = "com.floatink.pro.RESET_BOARD"
         const val ACTION_RESIZE_PRESET = "com.floatink.pro.RESIZE_PRESET"
 
@@ -270,6 +271,10 @@ class FloatingInkService : Service() {
             }
             ACTION_APPLY_PREFS -> {
                 applyPrefsLive()
+            }
+            ACTION_OPEN_NOTES -> {
+                if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this, wm)
+                simpleGoogle?.openOnly(isNotes = true)
             }
             ACTION_OPEN_GOOGLE -> {
                 if (isTouchLocked) setTouchLock(false)

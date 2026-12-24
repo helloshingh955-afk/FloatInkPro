@@ -236,7 +236,7 @@ class MainActivity : Activity() {
         try {
             if (action == FloatingInkService.ACTION_STOP) {
                 stopService(intent)
-            } else if (action == null || action == FloatingInkService.ACTION_OPEN_GOOGLE) {
+            } else if (action == null || action == FloatingInkService.ACTION_OPEN_GOOGLE || action == FloatingInkService.ACTION_OPEN_NOTES) {
                 startForegroundService(intent)
             } else if (FloatingInkService.isRunning) {
                 startService(intent)
@@ -303,7 +303,7 @@ class MainActivity : Activity() {
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        btnStartStop = makeButton("Start Floating", accentBlue).apply {
+        btnStartStop = makeButton("X: Ink", accentBlue).apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(42f), 1.4f).apply { marginEnd = dp(8f) }
             setOnClickListener {
                 if (FloatingInkService.isRunning) {
@@ -314,7 +314,7 @@ class MainActivity : Activity() {
                 }
             }
         }
-        val btnGoogle = makeButton("Open G Tab", chipDark, accentCyan).apply {
+        val btnGoogle = makeButton("Y: Google", chipDark, accentCyan).apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(42f), 1f)
             setOnClickListener { launchFloatingWithChecks(openGoogle = true) }
         }
@@ -345,7 +345,7 @@ class MainActivity : Activity() {
         val active = FloatingInkService.isRunning
         lblStatus.text = if (active) "● ACTIVE" else "● STOPPED"
         lblStatus.setTextColor(if (active) greenOk else textMuted)
-        btnStartStop.text = if (active) "Stop Floating" else "Start Floating"
+        btnStartStop.text = if (active) "Stop Ink" else "X: Ink"
         btnStartStop.background = roundedBg(if (active) redDanger else accentBlue, 11f)
     }
 
@@ -1255,4 +1255,66 @@ class MainActivity : Activity() {
             }
         }
     }
+
+    private fun showNotesFolderDialog() {
+        val active = FloatingNotesStore.getActiveNotes(this)
+        val bin = FloatingNotesStore.getBinNotes(this)
+        val lines = mutableListOf<String>()
+        val actions = mutableListOf<Pair<Boolean, SavedNoteFile>>()
+        active.forEach { n ->
+            val preview = n.content.replace("\n", " ").take(45)
+            lines.add("📝 $preview")
+            actions.add(false to n)
+        }
+        bin.forEach { n ->
+            val preview = n.content.replace("\n", " ").take(40)
+            lines.add("🗑️ [Bin] $preview")
+            actions.add(true to n)
+        }
+        if (lines.isEmpty()) {
+            android.app.AlertDialog.Builder(this)
+                .setTitle("ABC — Notes Folder")
+                .setMessage("SavedNotes folder abhi khali hai. Floating Notes mein likhte hi auto-save hoga.")
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("ABC — Notes Folder (${active.size} saved, ${bin.size} bin)")
+            .setItems(lines.toTypedArray()) { _, idx ->
+                val (inBin, note) = actions[idx]
+                if (!inBin) {
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle("Saved Note")
+                        .setMessage(note.content)
+                        .setPositiveButton("Copy") { _, _ ->
+                            val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("FloatInk Note", note.content))
+                        }
+                        .setNegativeButton("Move to Bin") { _, _ ->
+                            FloatingNotesStore.moveToBin(this, note.id)
+                            showNotesFolderDialog()
+                        }
+                        .setNeutralButton("Close", null)
+                        .show()
+                } else {
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle("Bin Note")
+                        .setMessage(note.content)
+                        .setPositiveButton("Restore") { _, _ ->
+                            FloatingNotesStore.restoreFromBin(this, note.id)
+                            showNotesFolderDialog()
+                        }
+                        .setNegativeButton("Delete Forever") { _, _ ->
+                            FloatingNotesStore.deletePermanently(this, note.id)
+                            showNotesFolderDialog()
+                        }
+                        .setNeutralButton("Close", null)
+                        .show()
+                }
+            }
+            .setPositiveButton("Close", null)
+            .show()
+    }
+
 }
