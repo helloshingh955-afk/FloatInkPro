@@ -29,7 +29,6 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
-import androidx.core.view.ViewCompat
 import java.net.URLEncoder
 
 class SimpleGoogleOverlay(
@@ -298,16 +297,18 @@ class SimpleGoogleOverlay(
             setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
             layoutParams = LinearLayout.LayoutParams(0, dp(32f), 1f).apply { marginEnd = dp(5f) }
         }
-        ViewCompat.setOnReceiveContentListener(input, arrayOf("image/*")) { _, payload ->
-            val clip = payload.clip
-            for (i in 0 until clip.itemCount) {
-                val uri = clip.getItemAt(i).uri
-                if (uri != null) {
-                    attachCapturedImage(uri)
-                    return@setOnReceiveContentListener null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            input.setOnReceiveContentListener(arrayOf("image/*")) { _, payload ->
+                val clip = payload.clip
+                for (i in 0 until clip.itemCount) {
+                    val uri = clip.getItemAt(i).uri
+                    if (uri != null) {
+                        attachCapturedImage(uri)
+                        return@setOnReceiveContentListener null
+                    }
                 }
+                payload
             }
-            payload
         }
         searchBox = input
 
