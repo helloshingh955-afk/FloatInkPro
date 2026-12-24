@@ -4,9 +4,11 @@ import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.util.TypedValue
 import android.view.Gravity
@@ -25,6 +27,7 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.view.ViewCompat
 import java.net.URLEncoder
 
 class SimpleGoogleOverlay(
@@ -42,6 +45,8 @@ class SimpleGoogleOverlay(
     private var notesBox: EditText? = null
     private var googleSection: LinearLayout? = null
     private var notesSection: LinearLayout? = null
+    private var pastedImageBanner: TextView? = null
+    private var pendingImageUri: Uri? = null
 
     private var isAdded = false
     private var isCollapsedToEdge = false
@@ -60,12 +65,45 @@ class SimpleGoogleOverlay(
     fun isVisible(): Boolean = isAdded && !isCollapsedToEdge
 
     fun toggle(startOnNotes: Boolean = false) {
-        if (!isAdded) {
-            show(startOnNotes)
-        } else if (isCollapsedToEdge) {
-            expandFromEdge(startOnNotes)
-        } else {
-            collapseToEdge()
+        if (!isAdded) show(startOnNotes)
+        else if (isCollapsedToEdge) expandFromEdge(startOnNotes)
+        else collapseToEdge()
+    }
+
+    fun attachCapturedImage(uri: Uri) {
+        pendingImageUri = uri
+        if (!isAdded) show(false) else expandFromEdge(false)
+        pastedImageBanner?.apply {
+            text = "Image ready ✓ — Tap to search on Google"
+            visibility = View.VISIBLE
+        }
+        // Directly launch Google Lens / Image search via Android intent so it works on All/Web without AI block
+        openImageInGoogle(uri)
+    }
+
+    private fun openImageInGoogle(uri: Uri) {
+        try {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/*"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                setPackage("com.google.android.googlequicksearchbox")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(intent)
+        } catch (_: Throwable) {
+            try {
+                val fallback = Intent(Intent.ACTION_SEND).apply {
+                    type = "image/*"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val chooser = Intent.createChooser(fallback, "Search image with Google").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(chooser)
+            } catch (_: Throwable) {
+                Toast.makeText(context, "Image search app nahi mila", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -97,12 +135,12 @@ class SimpleGoogleOverlay(
 
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(Color.WHITE, 14f, Color.parseColor("#38BDF8"), 1.5f)
-            elevation = dp(10f).toFloat()
+            background = roundBg(Color.WHITE, 14f, Color.parseColor("#CBD5E1"), 1.2f)
+            elevation = dp(8f).toFloat()
             clipToOutline = true
         }
 
-        // Top Header: Drag + Tabs (G / Note) + Minimize to Side + Close (wipe)
+        // Header
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -150,8 +188,8 @@ class SimpleGoogleOverlay(
             notesSection?.visibility = if (notesActive) View.VISIBLE else View.GONE
             tabGoogle.background = roundBg(if (notesActive) Color.parseColor("#1E293B") else Color.parseColor("#0B4FD6"), 8f)
             tabGoogle.setTextColor(Color.WHITE)
-            tabNotes.background = roundBg(if (notesActive) Color.parseColor("#F59E0B") else Color.parseColor("#1E293B"), 8f)
-            tabNotes.setTextColor(if (notesActive) Color.parseColor("#0F172A") else Color.WHITE)
+            tabNotes.background = roundBg(if (notesActive) Color.parseColor("#E6EB9E") else Color.parseColor("#1E293B"), 8f)
+            tabNotes.setTextColor(if (notesActive) Color.parseColor("#1C1917") else Color.WHITE)
         }
         tabGoogle.setOnClickListener { switchTab(false) }
         tabNotes.setOnClickListener { switchTab(true) }
@@ -216,7 +254,7 @@ class SimpleGoogleOverlay(
         opacityRow.addView(opLabel)
         opacityRow.addView(opSlider)
 
-        // === GOOGLE SECTION (All/Web only, keeps history until service closes) ===
+        // === GOOGLE SECTION ===
         val gSec = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -228,7 +266,7 @@ class SimpleGoogleOverlay(
             setBackgroundColor(Color.parseColor("#F1F5F9"))
         }
         val input = EditText(context).apply {
-            hint = "Search Google (All)..."
+            hint = "Search or paste image..."
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.parseColor("#0F172A"))
             textSize = 13f
@@ -237,6 +275,18 @@ class SimpleGoogleOverlay(
             background = roundBg(Color.WHITE, 8f, Color.parseColor("#CBD5E1"), 1f)
             setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
             layoutParams = LinearLayout.LayoutParams(0, dp(32f), 1f).apply { marginEnd = dp(5f) }
+        }
+        // Enable direct image pasting from Gboard clipboard!
+        ViewCompat.setOnReceiveContentListener(input, arrayOf("image/*")) { _, payload ->
+            val clip = payload.clip
+            for (i in 0 until clip.itemCount) {
+                val uri = clip.getItemAt(i).uri
+                if (uri != null) {
+                    attachCapturedImage(uri)
+                    return@setOnReceiveContentListener null
+                }
+            }
+            payload
         }
         searchBox = input
 
@@ -270,6 +320,18 @@ class SimpleGoogleOverlay(
         searchRow.addView(imgBtn)
         searchRow.addView(goBtn)
 
+        val imgBanner = TextView(context).apply {
+            textSize = 11f
+            setTextColor(Color.parseColor("#0C4A6E"))
+            setBackgroundColor(Color.parseColor("#E0F2FE"))
+            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+            visibility = View.GONE
+            setOnClickListener {
+                pendingImageUri?.let { openImageInGoogle(it) }
+            }
+        }
+        pastedImageBanner = imgBanner
+
         val wv = WebView(context).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             webViewClient = WebViewClient()
@@ -282,13 +344,14 @@ class SimpleGoogleOverlay(
         }
         webView = wv
         gSec.addView(searchRow)
+        gSec.addView(imgBanner)
         gSec.addView(wv)
         googleSection = gSec
 
-        // === FLOATING NOTES SECTION (Yellow card + Copy All + Auto-Save) ===
+        // === SOFT MUTED YELLOW NOTES SECTION (matches screenshot tone) ===
         val nSec = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#FEF08A"))
+            setBackgroundColor(Color.parseColor("#F1F4B5")) // soft muted yellow
             setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
@@ -299,7 +362,7 @@ class SimpleGoogleOverlay(
         }
         val noteTitle = TextView(context).apply {
             text = "Quick Floating Note"
-            setTextColor(Color.parseColor("#422006"))
+            setTextColor(Color.parseColor("#3F3F20"))
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
@@ -343,11 +406,11 @@ class SimpleGoogleOverlay(
 
         val nBox = EditText(context).apply {
             hint = "Type or paste notes here..."
-            setHintTextColor(Color.parseColor("#854D0E"))
+            setHintTextColor(Color.parseColor("#78716C"))
             setTextColor(Color.parseColor("#1C1917"))
             textSize = 14f
             gravity = Gravity.TOP or Gravity.START
-            background = roundBg(Color.parseColor("#FEF9C3"), 10f, Color.parseColor("#EAB308"), 1f)
+            background = roundBg(Color.parseColor("#F8FAD9"), 10f, Color.parseColor("#D9DE8E"), 1f)
             setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
@@ -364,21 +427,30 @@ class SimpleGoogleOverlay(
         switchTab(startOnNotes)
         root = container
 
-        // Compact side edge handle (like the bulb tab in screenshot)
+        // Ultra-slim muted side edge handle (minimal space, matches screenshot!)
         val eLp = WindowManager.LayoutParams(
-            dp(28f), dp(44f), type,
+            dp(22f), dp(38f), type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
-            y = dp(180f)
+            y = dp(160f)
         }
         val handle = TextView(context).apply {
             text = "💡"
-            textSize = 13f
+            textSize = 11f
             gravity = Gravity.CENTER
-            background = roundBg(Color.parseColor("#FEF08A"), 10f, Color.parseColor("#CA8A04"), 1.2f)
-            elevation = dp(6f).toFloat()
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E6F1F4B5")) // soft muted yellow
+                cornerRadii = floatArrayOf(
+                    dp(8f).toFloat(), dp(8f).toFloat(),
+                    0f, 0f,
+                    0f, 0f,
+                    dp(8f).toFloat(), dp(8f).toFloat()
+                )
+                setStroke(dp(1f), Color.parseColor("#C7CD7D"))
+            }
+            elevation = dp(4f).toFloat()
             visibility = View.GONE
             setOnClickListener { expandFromEdge(false) }
         }
@@ -421,10 +493,10 @@ class SimpleGoogleOverlay(
     }
 
     fun closeAndWipe() {
-        // Save non-empty note draft before wiping session
         val txt = notesBox?.text?.toString().orEmpty()
         if (txt.isNotBlank()) FloatingNotesStore.saveOrUpdate(context, currentNoteId, txt)
         currentNoteId = null
+        pendingImageUri = null
 
         webView?.let { wv ->
             try {
