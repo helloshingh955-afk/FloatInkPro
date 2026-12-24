@@ -2946,10 +2946,10 @@ class FloatingInkService : Service() {
                             if (tempUri != null) {
                                 pendingGoogleImageUri = tempUri
                                 lastGoogleImageUri = tempUri
-                                if (!googleAdded) openGoogleTab()
-                                updateGoogleReadyBanner("Screen captured ✓ — camera/upload icon tap karein")
-                                googleWebView?.loadUrl(GOOGLE_IMAGES_URL)
-                                showToast("Screen ready — Google camera icon tap karein")
+                                if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this, wm) {
+                                    beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
+                                }
+                                simpleGoogle?.openImageInGoogleLens(tempUri)
                             } else {
                                 showToast("Screen image cache nahi ho payi")
                             }
@@ -3032,10 +3032,10 @@ class FloatingInkService : Service() {
                             if (tempUri != null) {
                                 pendingGoogleImageUri = tempUri
                                 lastGoogleImageUri = tempUri
-                                if (!googleAdded) openGoogleTab()
-                                updateGoogleReadyBanner("Screen ready ✓ — camera/upload tap karein")
-                                googleWebView?.loadUrl(GOOGLE_IMAGES_URL)
-                                showToast("Screen ready — Google camera icon tap karein")
+                                if (simpleGoogle == null) simpleGoogle = SimpleGoogleOverlay(this, wm) {
+                                    beginCaptureFlow(CapturePurpose.GOOGLE_SEARCH_SCREEN)
+                                }
+                                simpleGoogle?.openImageInGoogleLens(tempUri)
                             }
                         }
                     }
