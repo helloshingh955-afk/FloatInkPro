@@ -65,6 +65,12 @@ class SimpleGoogleOverlay(
 
     fun isVisible(): Boolean = isAdded && !isCollapsedToEdge
 
+    fun toggle(startOnNotes: Boolean = false) {
+        if (!isAdded) show(startOnNotes)
+        else if (isCollapsedToEdge) expandFromEdge(startOnNotes)
+        else collapseToEdge()
+    }
+
     fun openOnly(isNotes: Boolean) {
         lastTabIsNotes = isNotes
         if (!isAdded) show(isNotes)
